@@ -116,6 +116,19 @@ db.getConnection(async (err, connection) => {
 
    const [orderCols] = await promiseDb.query('SHOW COLUMNS FROM orders');
    const orderColNames = orderCols.map(c => c.Field);
+   const orderIdColumn = orderCols.find(c => c.Field === 'order_id');
+   if (orderIdColumn && !String(orderIdColumn.Extra || '').includes('auto_increment')) {
+     const integerType = String(orderIdColumn.Type || '').match(
+       /^(tinyint|smallint|mediumint|int|integer|bigint)(?:\(\d+\))?(?: unsigned)?$/i
+     );
+     if (!integerType || !['PRI', 'UNI', 'MUL'].includes(orderIdColumn.Key)) {
+       throw new Error('orders.order_id must be an indexed integer column to enable AUTO_INCREMENT');
+     }
+     await promiseDb.query(
+       `ALTER TABLE orders MODIFY COLUMN order_id ${integerType[0]} NOT NULL AUTO_INCREMENT`
+     );
+     console.log('Enabled AUTO_INCREMENT on orders.order_id');
+   }
    if (!orderColNames.includes('subtotal_amount')) {
      await promiseDb.query('ALTER TABLE orders ADD COLUMN subtotal_amount DECIMAL(10,2) NULL AFTER user_id');
    }
