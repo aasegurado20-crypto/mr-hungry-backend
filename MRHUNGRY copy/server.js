@@ -153,8 +153,11 @@ const databaseReady = new Promise((resolve, reject) => {
    if (!orderColNames.includes('xendit_session_id')) {
      await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_session_id VARCHAR(64) NULL AFTER dragonpay_refno');
    }
+   if (!orderColNames.includes('xendit_invoice_id')) {
+     await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_invoice_id VARCHAR(64) NULL AFTER xendit_session_id');
+   }
    if (!orderColNames.includes('xendit_reference_id')) {
-     await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_reference_id VARCHAR(64) NULL AFTER xendit_session_id');
+     await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_reference_id VARCHAR(64) NULL AFTER xendit_invoice_id');
    }
    if (!orderColNames.includes('xendit_payment_id')) {
      await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_payment_id VARCHAR(64) NULL AFTER xendit_reference_id');
@@ -393,6 +396,7 @@ function hydrateOrderRow(row) {
    payment_status: row.payment_status || 'Unpaid',
    dragonpay_refno: row.dragonpay_refno || null,
    xendit_session_id: row.xendit_session_id || null,
+   xendit_invoice_id: row.xendit_invoice_id || null,
    xendit_reference_id: row.xendit_reference_id || null,
    xendit_payment_id: row.xendit_payment_id || null,
    qr_scanned: Number(row.qr_scanned) === 1 ? 1 : 0,
@@ -1023,7 +1027,7 @@ app.post('/api/orders', async (req, res) => {
 
 
 // 5a-2. Xendit Hosted Checkout (GCash / Maya)
-app.post('/api/payments/xendit/init', async (req, res) => {
+app.post('/api/payments/xendit/invoice', async (req, res) => {
  const numericOrderId = Number(req.body.order_id);
  const numericUserId = Number(req.body.user_id);
 
@@ -1055,7 +1059,7 @@ app.post('/api/payments/xendit/init', async (req, res) => {
 
  try {
    const [orderRows] = await promiseDb.query(
-     `SELECT o.*, u.email AS user_email, u.username
+     `SELECT o.*, u.email AS user_email
       FROM orders o
       LEFT JOIN users u ON o.user_id = u.user_id
       WHERE o.order_id = ? LIMIT 1`,
@@ -1087,87 +1091,207 @@ app.post('/api/payments/xendit/init', async (req, res) => {
    cancelUrl.searchParams.set('xendit_status', 'cancelled');
    cancelUrl.searchParams.set('xendit_order', orderCode);
 
-   const givenNames = String(order.username || 'Customer')
-     .replace(/[^A-Za-z0-9 ]/g, '')
-     .trim()
-     .slice(0, 100) || 'Customer';
-   const customer = {
-     reference_id: `MHKUSER${numericUserId}${crypto.randomBytes(6).toString('hex')}`,
-     type: 'INDIVIDUAL',
-     individual_detail: { given_names: givenNames }
-   };
    const customerEmail = String(order.user_email || '').trim();
-   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
-     customer.email = customerEmail;
-   }
 
    await promiseDb.query(
      `UPDATE orders
       SET payment_method = 'Online', payment_status = 'Pending',
-          xendit_session_id = NULL, xendit_reference_id = ?, xendit_payment_id = NULL
+          xendit_session_id = NULL, xendit_invoice_id = NULL,
+          xendit_reference_id = ?, xendit_payment_id = NULL
       WHERE order_id = ?`,
      [referenceId, numericOrderId]
    );
 
-   const xenditResponse = await fetch('https://api.xendit.co/sessions', {
+   const invoicePayload = {
+     external_id: referenceId,
+     amount: Number(amount.toFixed(2)),
+     currency: 'PHP',
+     invoice_duration: 86400,
+     payment_methods: ['GCASH', 'PAYMAYA'],
+     description: `Mr. Hungry Kitchen Order ${orderCode}`,
+     success_redirect_url: successUrl.toString(),
+     failure_redirect_url: cancelUrl.toString()
+   };
+   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+     invoicePayload.payer_email = customerEmail;
+   }
+
+   const xenditResponse = await fetch('https://api.xendit.co/v2/invoices', {
      method: 'POST',
      headers: {
        Authorization: `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`,
-       'Content-Type': 'application/json'
+       'Content-Type': 'application/json',
+       Accept: 'application/json'
      },
-     body: JSON.stringify({
-       reference_id: referenceId,
-       session_type: 'PAY',
-       mode: 'PAYMENT_LINK',
-       amount: Number(amount.toFixed(2)),
-       currency: 'PHP',
-       country: 'PH',
-       customer,
-       allowed_payment_channels: ['GCASH', 'PAYMAYA'],
-       capture_method: 'AUTOMATIC',
-       description: `Mr. Hungry Kitchen Order ${orderCode}`,
-       success_return_url: successUrl.toString(),
-       cancel_return_url: cancelUrl.toString()
-     })
+     body: JSON.stringify(invoicePayload)
    });
    const responseText = await xenditResponse.text();
-   let session;
+   let invoice;
    try {
-     session = responseText ? JSON.parse(responseText) : {};
+     invoice = responseText ? JSON.parse(responseText) : {};
    } catch {
-     session = {};
+     invoice = {};
    }
 
    if (!xenditResponse.ok) {
      console.error(
-       'Xendit session creation failed:',
+       'Xendit invoice creation failed:',
        xenditResponse.status,
-       session.error_code || '',
-       session.message || 'No error message returned'
+       invoice.error_code || '',
+       invoice.message || 'No error message returned'
      );
      return res.status(502).json({
-       error: 'Xendit could not create the payment session. Check the Railway logs and Xendit account configuration.'
+       error: 'Xendit could not create the payment invoice. Check the Railway logs and Xendit account configuration.'
      });
    }
-   if (!session.payment_session_id || !session.payment_link_url) {
-     console.error('Xendit session response is missing its session ID or payment link URL');
-     return res.status(502).json({ error: 'Xendit did not return a usable payment link.' });
+   if (!invoice.id || !invoice.invoice_url) {
+     console.error('Xendit invoice response is missing its ID or invoice URL');
+     return res.status(502).json({ error: 'Xendit did not return a usable invoice URL.' });
    }
 
    await promiseDb.query(
-     `UPDATE orders SET xendit_session_id = ?
+     `UPDATE orders SET xendit_invoice_id = ?
       WHERE order_id = ? AND xendit_reference_id = ?`,
-     [session.payment_session_id, numericOrderId, referenceId]
+     [invoice.id, numericOrderId, referenceId]
    );
 
    return res.json({
      mode: 'xendit',
-     session_id: session.payment_session_id,
-     payment_url: session.payment_link_url
+     invoice_id: invoice.id,
+     payment_url: invoice.invoice_url
    });
  } catch (err) {
-   console.error('POST /api/payments/xendit/init error:', err);
+   console.error('POST /api/payments/xendit/invoice error:', err);
    return res.status(502).json({ error: 'Failed to initialize Xendit checkout.' });
+ }
+});
+
+async function applyXenditInvoiceStatus(invoice) {
+ const invoiceId = String(invoice?.id || '').trim();
+ const referenceId = String(invoice?.external_id || '').trim();
+ if (!invoiceId || !referenceId) {
+   return { outcome: 'invalid' };
+ }
+
+ const [orderRows] = await promiseDb.query(
+   `SELECT order_id, total_amount, payment_status, xendit_invoice_id
+    FROM orders WHERE xendit_reference_id = ? LIMIT 1`,
+   [referenceId]
+ );
+ if (orderRows.length === 0) {
+   return { outcome: 'unknown' };
+ }
+
+ const order = orderRows[0];
+ if (String(order.xendit_invoice_id || '') !== invoiceId) {
+   return { outcome: 'stale' };
+ }
+
+ const status = String(invoice.status || '').toUpperCase();
+ if (status === 'PAID') {
+   const amount = Number(invoice.amount);
+   const paidAmount = invoice.paid_amount === undefined || invoice.paid_amount === null
+     ? amount
+     : Number(invoice.paid_amount);
+   const expectedAmount = Number(order.total_amount);
+   if (
+     (invoice.currency !== undefined &&
+       invoice.currency !== null &&
+       String(invoice.currency).toUpperCase() !== 'PHP') ||
+     !Number.isFinite(amount) ||
+     !Number.isFinite(paidAmount) ||
+     Math.round(amount * 100) !== Math.round(expectedAmount * 100) ||
+     Math.round(paidAmount * 100) !== Math.round(expectedAmount * 100)
+   ) {
+     return { outcome: 'invalid' };
+   }
+
+   await promiseDb.query(
+     `UPDATE orders
+      SET payment_method = 'Online', payment_status = 'Paid',
+          xendit_payment_id = COALESCE(?, xendit_payment_id)
+      WHERE order_id = ? AND xendit_invoice_id = ? AND payment_status <> 'Paid'`,
+     [invoice.payment_id ? String(invoice.payment_id) : null, order.order_id, invoiceId]
+   );
+   return { outcome: 'processed', payment_status: 'Paid' };
+ }
+
+ if (status === 'EXPIRED' && String(order.payment_status).toLowerCase() !== 'paid') {
+   await promiseDb.query(
+     `UPDATE orders SET payment_method = 'Online', payment_status = 'Failed'
+      WHERE order_id = ? AND xendit_invoice_id = ? AND payment_status <> 'Paid'`,
+     [order.order_id, invoiceId]
+   );
+   return { outcome: 'processed', payment_status: 'Failed' };
+ }
+
+ return { outcome: 'ignored', payment_status: order.payment_status || 'Pending' };
+}
+
+app.post('/api/payments/xendit/verify', async (req, res) => {
+ const numericOrderId = Number(req.body.order_id);
+ const numericUserId = Number(req.body.user_id);
+ if (!Number.isInteger(numericOrderId) || numericOrderId <= 0 ||
+     !Number.isInteger(numericUserId) || numericUserId <= 0) {
+   return res.status(400).json({ error: 'Valid order_id and user_id are required.' });
+ }
+
+ const secretKey = String(process.env.XENDIT_SECRET_KEY || '').trim();
+ if (!secretKey) {
+   return res.status(503).json({ error: 'Xendit payments are not configured on the server.' });
+ }
+
+ try {
+   const [orderRows] = await promiseDb.query(
+     `SELECT order_id, user_id, xendit_invoice_id, xendit_reference_id
+      FROM orders WHERE order_id = ? LIMIT 1`,
+     [numericOrderId]
+   );
+   if (orderRows.length === 0) {
+     return res.status(404).json({ error: 'Order not found.' });
+   }
+   const order = orderRows[0];
+   if (Number(order.user_id) !== numericUserId) {
+     return res.status(403).json({ error: 'Order does not belong to this user.' });
+   }
+   if (!order.xendit_invoice_id || !order.xendit_reference_id) {
+     return res.status(409).json({ error: 'This order has no Xendit invoice to verify.' });
+   }
+
+   const xenditResponse = await fetch(
+     `https://api.xendit.co/v2/invoices/${encodeURIComponent(order.xendit_invoice_id)}`,
+     {
+       headers: {
+         Authorization: `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`,
+         Accept: 'application/json'
+       }
+     }
+   );
+   const responseText = await xenditResponse.text();
+   let invoice;
+   try {
+     invoice = responseText ? JSON.parse(responseText) : {};
+   } catch {
+     invoice = {};
+   }
+   if (!xenditResponse.ok) {
+     console.error(
+       'Xendit invoice verification failed:',
+       xenditResponse.status,
+       invoice.error_code || '',
+       invoice.message || 'No error message returned'
+     );
+     return res.status(502).json({ error: 'Could not verify the Xendit invoice.' });
+   }
+
+   const result = await applyXenditInvoiceStatus(invoice);
+   if (result.outcome === 'invalid' || result.outcome === 'stale' || result.outcome === 'unknown') {
+     return res.status(409).json({ error: 'Xendit invoice details did not match this order.' });
+   }
+   return res.json({ payment_status: result.payment_status || 'Pending' });
+ } catch (err) {
+   console.error('POST /api/payments/xendit/verify error:', err);
+   return res.status(502).json({ error: 'Failed to verify the Xendit invoice.' });
  }
 });
 
@@ -1188,55 +1312,71 @@ app.post('/api/payments/xendit/webhook', async (req, res) => {
    return res.status(401).json({ error: 'Invalid Xendit webhook token.' });
  }
 
- const event = String(req.body?.event || '');
- const session = req.body?.data;
- const referenceId = String(session?.reference_id || '').trim();
- if (!referenceId || !session || typeof session !== 'object') {
-   return res.status(400).json({ error: 'Invalid Xendit session webhook payload.' });
- }
- if (!['payment_session.completed', 'payment_session.expired'].includes(event)) {
-   return res.status(200).json({ message: 'Webhook event ignored.' });
- }
-
  try {
-   const [orderRows] = await promiseDb.query(
-     'SELECT order_id, total_amount, payment_status FROM orders WHERE xendit_reference_id = ? LIMIT 1',
-     [referenceId]
-   );
-   if (orderRows.length === 0) {
-     console.warn('Ignoring Xendit webhook for an unknown reference:', referenceId);
-     return res.status(200).json({ message: 'Unknown payment reference ignored.' });
-   }
-
-   const order = orderRows[0];
-   if (event === 'payment_session.completed') {
-     const receivedAmount = Number(session.amount);
-     if (
-       session.status !== 'COMPLETED' ||
-       session.session_type !== 'PAY' ||
-       session.currency !== 'PHP' ||
-       !session.payment_id ||
-       !Number.isFinite(receivedAmount) ||
-       Math.round(receivedAmount * 100) !== Math.round(Number(order.total_amount) * 100)
-     ) {
-       console.error('Xendit completed webhook did not match the expected order amount or status');
-       return res.status(400).json({ error: 'Xendit payment details do not match the order.' });
+   const event = String(req.body?.event || '');
+   const isSessionEvent = ['payment_session.completed', 'payment_session.expired'].includes(event);
+   if (isSessionEvent) {
+     const session = req.body?.data;
+     const referenceId = String(session?.reference_id || '').trim();
+     if (!referenceId || !session || typeof session !== 'object') {
+       return res.status(400).json({ error: 'Invalid Xendit session webhook payload.' });
      }
-     await promiseDb.query(
-       `UPDATE orders
-        SET payment_method = 'Online', payment_status = 'Paid', xendit_payment_id = ?
-        WHERE order_id = ? AND xendit_reference_id = ?`,
-       [String(session.payment_id), order.order_id, referenceId]
+
+     const [orderRows] = await promiseDb.query(
+       'SELECT order_id, total_amount, payment_status FROM orders WHERE xendit_reference_id = ? LIMIT 1',
+       [referenceId]
      );
-   } else if (session.status === 'EXPIRED' && String(order.payment_status).toLowerCase() !== 'paid') {
-     await promiseDb.query(
-       `UPDATE orders SET payment_method = 'Online', payment_status = 'Failed'
-        WHERE order_id = ? AND xendit_reference_id = ? AND payment_status <> 'Paid'`,
-       [order.order_id, referenceId]
-     );
+     if (orderRows.length === 0) {
+       console.warn('Ignoring Xendit webhook for an unknown reference:', referenceId);
+       return res.status(200).json({ message: 'Unknown payment reference ignored.' });
+     }
+     const order = orderRows[0];
+     if (event === 'payment_session.completed') {
+       const receivedAmount = Number(session.amount);
+       if (
+         session.status !== 'COMPLETED' ||
+         session.session_type !== 'PAY' ||
+         session.currency !== 'PHP' ||
+         !session.payment_id ||
+         !Number.isFinite(receivedAmount) ||
+         Math.round(receivedAmount * 100) !== Math.round(Number(order.total_amount) * 100)
+       ) {
+         console.error('Xendit completed webhook did not match the expected order amount or status');
+         return res.status(400).json({ error: 'Xendit payment details do not match the order.' });
+       }
+       await promiseDb.query(
+         `UPDATE orders
+          SET payment_method = 'Online', payment_status = 'Paid', xendit_payment_id = ?
+          WHERE order_id = ? AND xendit_reference_id = ?`,
+         [String(session.payment_id), order.order_id, referenceId]
+       );
+     } else if (session.status === 'EXPIRED' && String(order.payment_status).toLowerCase() !== 'paid') {
+       await promiseDb.query(
+         `UPDATE orders SET payment_method = 'Online', payment_status = 'Failed'
+          WHERE order_id = ? AND xendit_reference_id = ? AND payment_status <> 'Paid'`,
+         [order.order_id, referenceId]
+       );
+     }
+
+     return res.status(200).json({ message: 'Xendit session webhook processed.' });
    }
 
-   return res.status(200).json({ message: 'Xendit webhook processed.' });
+   const invoiceStatus = String(req.body?.status || '').toUpperCase();
+   if (!['PAID', 'EXPIRED'].includes(invoiceStatus)) {
+     return res.status(200).json({ message: 'Webhook event ignored.' });
+   }
+
+   const result = await applyXenditInvoiceStatus(req.body);
+   if (result.outcome === 'unknown' || result.outcome === 'stale') {
+     console.warn('Ignoring Xendit webhook for an unknown or stale invoice:', req.body?.id || '');
+     return res.status(200).json({ message: 'Unknown invoice ignored.' });
+   }
+   if (result.outcome === 'invalid') {
+     console.error('Xendit invoice webhook did not match the expected order amount or status');
+     return res.status(400).json({ error: 'Xendit invoice details do not match the order.' });
+   }
+
+   return res.status(200).json({ message: 'Xendit invoice webhook processed.' });
  } catch (err) {
    console.error('POST /api/payments/xendit/webhook error:', err);
    return res.status(500).json({ error: 'Failed to process Xendit webhook.' });
