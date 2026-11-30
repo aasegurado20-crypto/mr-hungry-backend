@@ -116,26 +116,6 @@ db.getConnection(async (err, connection) => {
 
    const [orderCols] = await promiseDb.query('SHOW COLUMNS FROM orders');
    const orderColNames = orderCols.map(c => c.Field);
-   const orderIdColumn = orderCols.find(c => c.Field === 'order_id');
-   if (orderIdColumn && !String(orderIdColumn.Extra || '').includes('auto_increment')) {
-     const integerType = String(orderIdColumn.Type || '').match(
-       /^(tinyint|smallint|mediumint|int|integer|bigint)(?:\(\d+\))?(?: unsigned)?$/i
-     );
-     if (!integerType) {
-       throw new Error(`orders.order_id must be an integer column to enable AUTO_INCREMENT (found ${orderIdColumn.Type})`);
-     }
-     const [orderIndexes] = await promiseDb.query('SHOW INDEX FROM orders');
-     const hasLeadingOrderIdIndex = orderIndexes.some(
-       index => index.Column_name === 'order_id' && Number(index.Seq_in_index) === 1
-     );
-     if (!hasLeadingOrderIdIndex) {
-       await promiseDb.query('ALTER TABLE orders ADD UNIQUE INDEX uq_orders_order_id (order_id)');
-     }
-     await promiseDb.query(
-       `ALTER TABLE orders MODIFY COLUMN order_id ${integerType[0]} NOT NULL AUTO_INCREMENT`
-     );
-     console.log('Enabled AUTO_INCREMENT on orders.order_id');
-   }
    if (!orderColNames.includes('subtotal_amount')) {
      await promiseDb.query('ALTER TABLE orders ADD COLUMN subtotal_amount DECIMAL(10,2) NULL AFTER user_id');
    }
@@ -191,6 +171,119 @@ db.getConnection(async (err, connection) => {
        INDEX idx_vouchers_user (user_id)
      )
    `);
+
+   const orderIdColumn = orderCols.find(c => c.Field === 'order_id');
+   if (orderIdColumn && !String(orderIdColumn.Extra || '').includes('auto_increment')) {
+     const integerType = String(orderIdColumn.Type || '').match(
+       /^(tinyint|smallint|mediumint|int|integer|bigint)(?:\(\d+\))?(?: unsigned)?$/i
+     );
+     if (!integerType) {
+       throw new Error(`orders.order_id must be an integer column to enable AUTO_INCREMENT (found ${orderIdColumn.Type})`);
+     }
+
+     const [duplicateOrderIds] = await promiseDb.query(
+       `SELECT order_id, COUNT(*) AS duplicate_count
+        FROM orders
+        WHERE order_id IS NOT NULL
+        GROUP BY order_id
+        HAVING COUNT(*) > 1`
+     );
+     const [nullOrderIds] = await promiseDb.query(
+       'SELECT COUNT(*) AS duplicate_count FROM orders WHERE order_id IS NULL'
+     );
+     if (Number(nullOrderIds[0].duplicate_count) > 0) {
+       duplicateOrderIds.push({
+         order_id: null,
+         duplicate_count: Number(nullOrderIds[0].duplicate_count)
+       });
+     }
+
+     if (duplicateOrderIds.length) {
+       if (!orderColNames.includes('qr_code_hash')) {
+         throw new Error('Cannot safely repair duplicate order IDs without orders.qr_code_hash');
+       }
+
+       const [maxRows] = await promiseDb.query(
+         'SELECT COALESCE(MAX(order_id), 0) + 1 AS next_order_id FROM orders'
+       );
+       let nextOrderId = Number(maxRows[0].next_order_id);
+       if (!Number.isSafeInteger(nextOrderId) || nextOrderId <= 0) {
+         throw new Error('Cannot safely allocate replacement order IDs');
+       }
+
+       const conn = await promiseDb.getConnection();
+       let repairedCount = 0;
+       try {
+         await conn.beginTransaction();
+         for (const duplicate of duplicateOrderIds) {
+           const [rows] = await conn.query(
+             'SELECT order_id, qr_code_hash, voucher_id FROM orders WHERE order_id <=> ? ORDER BY qr_code_hash',
+             [duplicate.order_id]
+           );
+           if (rows.length !== Number(duplicate.duplicate_count)) {
+             throw new Error(`Order rows changed while repairing order_id ${duplicate.order_id}`);
+           }
+
+           const voucherIds = rows
+             .filter(row => row.voucher_id !== null && row.voucher_id !== undefined)
+             .map(row => String(row.voucher_id));
+           if (new Set(voucherIds).size !== voucherIds.length) {
+             throw new Error(`Cannot safely repair order_id ${duplicate.order_id}: duplicate voucher references`);
+           }
+
+           const rowsToReassign = duplicate.order_id === null ? rows : rows.slice(1);
+           for (const row of rowsToReassign) {
+             const qrCodeHash = String(row.qr_code_hash || '').trim();
+             if (!qrCodeHash) {
+               throw new Error(`Cannot safely repair order_id ${duplicate.order_id}: missing QR code hash`);
+             }
+             const [hashMatches] = await conn.query(
+               'SELECT COUNT(*) AS match_count FROM orders WHERE qr_code_hash = ?',
+               [qrCodeHash]
+             );
+             if (Number(hashMatches[0].match_count) !== 1) {
+               throw new Error(`Cannot safely repair order_id ${duplicate.order_id}: QR code hash is not unique`);
+             }
+
+             const [updateResult] = await conn.query(
+               'UPDATE orders SET order_id = ? WHERE order_id <=> ? AND qr_code_hash = ?',
+               [nextOrderId, duplicate.order_id, qrCodeHash]
+             );
+             if (updateResult.affectedRows !== 1) {
+               throw new Error(`Could not assign a unique ID to order_id ${duplicate.order_id}`);
+             }
+             if (row.voucher_id !== null && row.voucher_id !== undefined) {
+               await conn.query(
+                 'UPDATE customer_vouchers SET order_id = ? WHERE voucher_id = ?',
+                 [nextOrderId, row.voucher_id]
+               );
+             }
+             nextOrderId += 1;
+             repairedCount += 1;
+           }
+         }
+         await conn.commit();
+       } catch (migrationErr) {
+         await conn.rollback();
+         throw migrationErr;
+       } finally {
+         conn.release();
+       }
+       console.log(`Reassigned ${repairedCount} duplicate or null order ID(s)`);
+     }
+
+     const [orderIndexes] = await promiseDb.query('SHOW INDEX FROM orders');
+     const hasLeadingOrderIdIndex = orderIndexes.some(
+       index => index.Column_name === 'order_id' && Number(index.Seq_in_index) === 1
+     );
+     if (!hasLeadingOrderIdIndex) {
+       await promiseDb.query('ALTER TABLE orders ADD UNIQUE INDEX uq_orders_order_id (order_id)');
+     }
+     await promiseDb.query(
+       `ALTER TABLE orders MODIFY COLUMN order_id ${integerType[0]} NOT NULL AUTO_INCREMENT`
+     );
+     console.log('Enabled AUTO_INCREMENT on orders.order_id');
+   }
  } catch (schemaErr) {
    console.error('Schema check warning:', schemaErr.message);
  }
