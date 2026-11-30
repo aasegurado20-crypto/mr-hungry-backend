@@ -121,8 +121,15 @@ db.getConnection(async (err, connection) => {
      const integerType = String(orderIdColumn.Type || '').match(
        /^(tinyint|smallint|mediumint|int|integer|bigint)(?:\(\d+\))?(?: unsigned)?$/i
      );
-     if (!integerType || !['PRI', 'UNI', 'MUL'].includes(orderIdColumn.Key)) {
-       throw new Error('orders.order_id must be an indexed integer column to enable AUTO_INCREMENT');
+     if (!integerType) {
+       throw new Error(`orders.order_id must be an integer column to enable AUTO_INCREMENT (found ${orderIdColumn.Type})`);
+     }
+     const [orderIndexes] = await promiseDb.query('SHOW INDEX FROM orders');
+     const hasLeadingOrderIdIndex = orderIndexes.some(
+       index => index.Column_name === 'order_id' && Number(index.Seq_in_index) === 1
+     );
+     if (!hasLeadingOrderIdIndex) {
+       await promiseDb.query('ALTER TABLE orders ADD UNIQUE INDEX uq_orders_order_id (order_id)');
      }
      await promiseDb.query(
        `ALTER TABLE orders MODIFY COLUMN order_id ${integerType[0]} NOT NULL AUTO_INCREMENT`
