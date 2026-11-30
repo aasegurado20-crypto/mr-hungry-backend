@@ -83,13 +83,14 @@ function hasRealDragonpayCredentials() {
 
 
 // Test Database Connection & Ensure Schema Columns/Tables Exist
-db.getConnection(async (err, connection) => {
- if (err) {
-   console.error('Database connection failed: ', err.stack);
-   return;
- }
- console.log('Connected to MySQL database: mr_hungry_kitchen');
- connection.release();
+const databaseReady = new Promise((resolve, reject) => {
+ db.getConnection(async (err, connection) => {
+   if (err) {
+     reject(err);
+     return;
+   }
+   console.log('Connected to MySQL database: mr_hungry_kitchen');
+   connection.release();
 
 
  try {
@@ -189,7 +190,10 @@ db.getConnection(async (err, connection) => {
    }
 
    const orderIdColumn = orderCols.find(c => c.Field === 'order_id');
-   if (orderIdColumn && !String(orderIdColumn.Extra || '').includes('auto_increment')) {
+   if (!orderIdColumn) {
+     throw new Error('orders.order_id column is missing');
+   }
+   if (!String(orderIdColumn.Extra || '').includes('auto_increment')) {
      const integerType = String(orderIdColumn.Type || '').match(
        /^(tinyint|smallint|mediumint|int|integer|bigint)(?:\(\d+\))?(?: unsigned)?$/i
      );
@@ -300,9 +304,18 @@ db.getConnection(async (err, connection) => {
      );
      console.log('Enabled AUTO_INCREMENT on orders.order_id');
    }
+   const [verifiedOrderIdColumns] = await promiseDb.query(
+     "SHOW COLUMNS FROM orders LIKE 'order_id'"
+   );
+   if (!String(verifiedOrderIdColumns[0]?.Extra || '').includes('auto_increment')) {
+     throw new Error('orders.order_id is not AUTO_INCREMENT after migration');
+   }
+   resolve();
  } catch (schemaErr) {
-   console.error('Schema check warning:', schemaErr.message);
+   console.error('Schema check failed:', schemaErr.stack || schemaErr);
+   reject(schemaErr);
  }
+ });
 });
 
 
@@ -1842,6 +1855,15 @@ app.delete('/api/reservations/:id', async (req, res) => {
 
 
 // Start Server
-app.listen(PORT, () => {
- console.log(`Server is running on http://localhost:${PORT}`);
-});
+databaseReady
+ .then(() => {
+   app.listen(PORT, () => {
+     console.log(`Server is running on http://localhost:${PORT}`);
+   });
+ })
+ .catch(err => {
+   console.error('Database initialization failed; refusing to start API:', err.stack || err);
+   db.end(() => {
+     process.exitCode = 1;
+   });
+ });
