@@ -849,6 +849,19 @@ app.post('/api/vouchers/claim', async (req, res) => {
 
 
 // 5. Place Order -> Generates Unique "MHK XXX" Code + Optional Voucher Discount + Saves Items JSON
+app.use('/api/orders', (req, res, next) => {
+ if (req.method !== 'POST') {
+   return next();
+ }
+ databaseReady.then(() => next()).catch(err => {
+   console.error('Order creation blocked because database initialization failed:', err.message);
+   return res.status(503).json({
+     error: 'Order service is unavailable because database setup did not complete. Check the backend startup logs.'
+   });
+ });
+});
+
+
 app.post('/api/orders', async (req, res) => {
  const { user_id, total_amount, status, items, voucher_id, payment_method, payment_status } = req.body;
  const numericUserId = Number(user_id);
@@ -1855,15 +1868,9 @@ app.delete('/api/reservations/:id', async (req, res) => {
 
 
 // Start Server
-databaseReady
- .then(() => {
-   app.listen(PORT, () => {
-     console.log(`Server is running on http://localhost:${PORT}`);
-   });
- })
- .catch(err => {
-   console.error('Database initialization failed; refusing to start API:', err.stack || err);
-   db.end(() => {
-     process.exitCode = 1;
-   });
- });
+databaseReady.catch(err => {
+ console.error('Database initialization failed:', err.stack || err);
+});
+app.listen(PORT, () => {
+ console.log(`Server is running on http://localhost:${PORT}`);
+});
