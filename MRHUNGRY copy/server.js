@@ -2,6 +2,13 @@ const express = require('express');
 const mysql = require('mysql2');
 const cors = require('cors');
 const crypto = require('crypto');
+const { EMPTY_AUDIT_HASH, calculateAuditHash, verifyAuditEntries } = require('./admin-audit');
+const {
+  appendMenuImageInChunks,
+  parseMenuImageDataUrl,
+  readLegacyMenuImageInChunks,
+  readMenuImageInChunks
+} = require('./menu-image');
 require('dotenv').config();
 
 
@@ -25,7 +32,7 @@ if (process.env.NODE_ENV === 'production' && !allowedOrigins.length) {
  throw new Error('CORS_ORIGINS must be configured in production.');
 }
 app.use(allowedOrigins.length ? cors({ origin: allowedOrigins }) : cors());
-app.use(express.json());
+app.use(express.json({ limit: '8mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 
@@ -72,13 +79,22 @@ function generateSystemPassword(length = 12) {
 }
 
 
-function hasRealDragonpayCredentials() {
- const merchantId = String(process.env.DRAGONPAY_MERCHANT_ID || '').trim();
- const secretKey = String(process.env.DRAGONPAY_SECRET_KEY || '').trim();
- if (!merchantId || !secretKey) return false;
- if (merchantId === 'YOUR_TEST_MERCHANT_ID' || secretKey === 'YOUR_TEST_SECRET_KEY') return false;
- if (merchantId.startsWith('YOUR_') || secretKey.startsWith('YOUR_')) return false;
- return true;
+function describeXenditError(payload, secretKey) {
+ const code = String(payload?.error_code || payload?.code || '').trim();
+ const rawMessage = typeof payload?.message === 'string'
+   ? payload.message
+   : typeof payload?.error === 'string'
+     ? payload.error
+     : '';
+ let message = rawMessage
+   .replace(/[\u0000-\u001f\u007f]/g, ' ')
+   .replace(/\s+/g, ' ')
+   .trim();
+ if (secretKey && message.includes(secretKey)) {
+   message = message.split(secretKey).join('[redacted]');
+ }
+ message = message.slice(0, 240);
+ return [code, message].filter(Boolean).join(': ');
 }
 
 
@@ -114,6 +130,29 @@ const databaseReady = new Promise((resolve, reject) => {
      "UPDATE users SET role = 'admin' WHERE role = '' AND must_change_password = 1"
    );
 
+   const [productCols] = await promiseDb.query('SHOW COLUMNS FROM products');
+   const productColNames = productCols.map(c => c.Field);
+   if (!productColNames.includes('image_url')) {
+     await promiseDb.query('ALTER TABLE products ADD COLUMN image_url VARCHAR(255) NULL');
+   }
+   if (!productColNames.includes('image_data')) {
+     await promiseDb.query('ALTER TABLE products ADD COLUMN image_data MEDIUMBLOB NULL');
+   }
+   if (!productColNames.includes('image_mime_type')) {
+     await promiseDb.query('ALTER TABLE products ADD COLUMN image_mime_type VARCHAR(32) NULL');
+   }
+   if (!productColNames.includes('image_size')) {
+     await promiseDb.query('ALTER TABLE products ADD COLUMN image_size INT UNSIGNED NULL');
+   }
+   await promiseDb.query(`
+     CREATE TABLE IF NOT EXISTS product_image_chunks (
+       product_id INT NOT NULL,
+       chunk_index INT UNSIGNED NOT NULL,
+       image_chunk MEDIUMBLOB NOT NULL,
+       PRIMARY KEY (product_id, chunk_index)
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+   `);
+
 
    const [orderCols] = await promiseDb.query('SHOW COLUMNS FROM orders');
    const orderColNames = orderCols.map(c => c.Field);
@@ -147,11 +186,8 @@ const databaseReady = new Promise((resolve, reject) => {
    if (!orderColNames.includes('payment_status')) {
      await promiseDb.query("ALTER TABLE orders ADD COLUMN payment_status VARCHAR(24) NOT NULL DEFAULT 'Unpaid' AFTER payment_method");
    }
-   if (!orderColNames.includes('dragonpay_refno')) {
-     await promiseDb.query('ALTER TABLE orders ADD COLUMN dragonpay_refno VARCHAR(64) NULL AFTER payment_status');
-   }
    if (!orderColNames.includes('xendit_session_id')) {
-     await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_session_id VARCHAR(64) NULL AFTER dragonpay_refno');
+     await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_session_id VARCHAR(64) NULL AFTER payment_status');
    }
    if (!orderColNames.includes('xendit_invoice_id')) {
      await promiseDb.query('ALTER TABLE orders ADD COLUMN xendit_invoice_id VARCHAR(64) NULL AFTER xendit_session_id');
@@ -184,6 +220,42 @@ const databaseReady = new Promise((resolve, reject) => {
        INDEX idx_vouchers_user (user_id)
      )
    `);
+
+   await promiseDb.query(`
+     CREATE TABLE IF NOT EXISTS user_sessions (
+       token_hash CHAR(64) NOT NULL PRIMARY KEY,
+       user_id BIGINT UNSIGNED NOT NULL,
+       expires_at DATETIME NOT NULL,
+       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+       INDEX idx_user_sessions_user (user_id),
+       INDEX idx_user_sessions_expiry (expires_at)
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+   `);
+   await promiseDb.query(`
+     CREATE TABLE IF NOT EXISTS admin_audit_log (
+       audit_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+       actor_user_id BIGINT UNSIGNED NOT NULL,
+       actor_username VARCHAR(100) NOT NULL,
+       actor_role VARCHAR(24) NOT NULL,
+       target_type VARCHAR(32) NOT NULL,
+       target_id VARCHAR(64) NOT NULL,
+       action_title VARCHAR(120) NOT NULL,
+       summary VARCHAR(500) NOT NULL,
+       created_at DATETIME(3) NOT NULL,
+       previous_hash CHAR(64) NOT NULL,
+       entry_hash CHAR(64) NOT NULL
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+   `);
+   await promiseDb.query(`
+     CREATE TABLE IF NOT EXISTS admin_audit_chain_state (
+       chain_id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+       latest_hash CHAR(64) NOT NULL
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+   `);
+   await promiseDb.query(
+     'INSERT IGNORE INTO admin_audit_chain_state (chain_id, latest_hash) VALUES (1, ?)',
+     [EMPTY_AUDIT_HASH]
+   );
 
    const [orderIndexes] = await promiseDb.query('SHOW INDEX FROM orders');
    if (!orderIndexes.some(index => index.Key_name === 'idx_orders_xendit_reference')) {
@@ -343,6 +415,138 @@ const databaseReady = new Promise((resolve, reject) => {
 });
 
 
+function requireRoles(...allowedRoles) {
+ const roles = new Set(allowedRoles.map(role => String(role).toLowerCase()));
+ return async (req, res, next) => {
+   try {
+     await databaseReady;
+     const authorization = String(req.get('authorization') || '');
+     const match = authorization.match(/^Bearer ([a-f0-9]{64})$/i);
+     if (!match) {
+       return res.status(401).json({ error: 'Sign in again to continue this staff action.' });
+     }
+
+     const tokenHash = crypto.createHash('sha256').update(match[1]).digest('hex');
+     const [rows] = await promiseDb.query(
+       `SELECT u.user_id, u.username, u.role
+        FROM user_sessions s
+        JOIN users u ON u.user_id = s.user_id
+        WHERE s.token_hash = ? AND s.expires_at > UTC_TIMESTAMP()
+        LIMIT 1`,
+       [tokenHash]
+     );
+     if (!rows.length) {
+       return res.status(401).json({ error: 'Your staff session has expired. Sign in again.' });
+     }
+
+     const user = rows[0];
+     if (!roles.has(String(user.role || '').toLowerCase())) {
+       return res.status(403).json({ error: 'Your account is not permitted to perform this action.' });
+     }
+
+     req.authenticatedUser = user;
+     return next();
+   } catch (err) {
+     console.error('Staff authorization error:', err);
+     return res.status(500).json({ error: 'Could not verify the staff session.' });
+   }
+ };
+}
+
+
+async function appendAuditEvent(conn, actor, targetType, targetId, actionTitle, summary) {
+ const [stateRows] = await conn.query(
+   'SELECT latest_hash FROM admin_audit_chain_state WHERE chain_id = 1 FOR UPDATE'
+ );
+ if (!stateRows.length) {
+   throw new Error('Audit chain state is missing.');
+ }
+
+ const previousHash = String(stateRows[0].latest_hash);
+ const createdAt = new Date().toISOString();
+ const databaseTimestamp = createdAt.slice(0, 23).replace('T', ' ');
+ const [result] = await conn.query(
+   `INSERT INTO admin_audit_log
+      (actor_user_id, actor_username, actor_role, target_type, target_id,
+       action_title, summary, created_at, previous_hash, entry_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+   [
+     actor.user_id,
+     String(actor.username),
+     String(actor.role).toLowerCase(),
+     targetType,
+     String(targetId),
+     actionTitle,
+     summary,
+     databaseTimestamp,
+     previousHash,
+     EMPTY_AUDIT_HASH
+   ]
+ );
+ const entry = {
+   audit_id: result.insertId,
+   actor_user_id: actor.user_id,
+   actor_username: String(actor.username),
+   actor_role: String(actor.role).toLowerCase(),
+   target_type: targetType,
+   target_id: String(targetId),
+   action_title: actionTitle,
+   summary,
+   created_at: createdAt,
+   previous_hash: previousHash
+ };
+ const entryHash = calculateAuditHash(entry);
+ await conn.query(
+   'UPDATE admin_audit_log SET entry_hash = ? WHERE audit_id = ?',
+   [entryHash, result.insertId]
+ );
+ await conn.query(
+   'UPDATE admin_audit_chain_state SET latest_hash = ? WHERE chain_id = 1',
+   [entryHash]
+ );
+}
+
+
+async function verifyAuditChain() {
+ const conn = await promiseDb.getConnection();
+ try {
+   await conn.beginTransaction();
+   const [rows] = await conn.query(
+     `SELECT audit_id, actor_user_id, actor_username, actor_role, target_type, target_id,
+             action_title, summary,
+             DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at_utc,
+             previous_hash, entry_hash
+      FROM admin_audit_log
+      ORDER BY audit_id ASC`
+   );
+   const entries = rows.map(row => {
+     const timestamp = new Date(row.created_at_utc);
+     const createdAt = Number.isNaN(timestamp.getTime()) ? '' : timestamp.toISOString();
+     return { ...row, created_at: createdAt };
+   });
+
+   const [stateRows] = await conn.query(
+     'SELECT latest_hash FROM admin_audit_chain_state WHERE chain_id = 1 LIMIT 1'
+   );
+   const verification = verifyAuditEntries(
+     entries,
+     stateRows.length ? stateRows[0].latest_hash : null
+   );
+   await conn.commit();
+
+   return {
+     ...verification,
+     entries: entries.reverse()
+   };
+ } catch (err) {
+   await conn.rollback();
+   throw err;
+ } finally {
+   conn.release();
+ }
+}
+
+
 function normalizeOptionsArray(optionsInput) {
  if (Array.isArray(optionsInput)) {
    return optionsInput.map(o => String(o).trim()).filter(Boolean);
@@ -384,8 +588,12 @@ function hydrateOrderRow(row) {
    : calculateEarnedPoints(totalAmt);
 
 
+ const safeRow = Object.fromEntries(
+   Object.entries(row).filter(([field]) => !field.toLowerCase().endsWith('_refno'))
+ );
+
  return {
-   ...row,
+   ...safeRow,
    subtotal_amount: subtotalAmt,
    discount_amount: discountAmt,
    total_amount: totalAmt,
@@ -394,7 +602,6 @@ function hydrateOrderRow(row) {
    is_archived: Number(row.is_archived) === 1 ? 1 : 0,
    payment_method: row.payment_method || 'Cash',
    payment_status: row.payment_status || 'Unpaid',
-   dragonpay_refno: row.dragonpay_refno || null,
    xendit_session_id: row.xendit_session_id || null,
    xendit_invoice_id: row.xendit_invoice_id || null,
    xendit_reference_id: row.xendit_reference_id || null,
@@ -451,16 +658,6 @@ async function generateUniqueVoucherCode() {
 }
 
 
-function buildDragonpayDigest(parts) {
- const algo = (process.env.DRAGONPAY_DIGEST_ALGO || 'sha1').toLowerCase();
- const hashAlgo = algo === 'sha512' ? 'sha512' : 'sha1';
- return crypto
-   .createHash(hashAlgo)
-   .update(parts.join(':'), 'utf8')
-   .digest('hex');
-}
-
-
 // --- API ROUTES ---
 
 
@@ -470,12 +667,33 @@ app.get('/', (req, res) => {
 });
 
 
+app.get('/api/admin/audit-log', requireRoles('owner', 'admin'), async (req, res) => {
+ try {
+   const verification = await verifyAuditChain();
+   return res.json({
+     entries: verification.entries,
+     chain_valid: verification.valid,
+     entry_count: verification.entry_count,
+     mismatch_entry_id: verification.mismatch_entry_id,
+     verified_at: new Date().toISOString()
+   });
+ } catch (err) {
+   console.error('GET /api/admin/audit-log error:', err);
+   return res.status(500).json({ error: 'Could not load and verify the admin audit log.' });
+ }
+});
+
+
 // 2. Get All Products (Menu Items)
 app.get('/api/products', async (req, res) => {
  try {
-   const [results] = await promiseDb.query('SELECT * FROM products ORDER BY product_id ASC');
+   await databaseReady;
+   const [results] = await promiseDb.query(
+     'SELECT product_id, sku, name, category_name, description, price, is_available, stock_quantity, created_at, options_json, option_limit, image_url FROM products ORDER BY product_id ASC'
+   );
    const formatted = results.map(row => ({
      ...row,
+     image_url: row.image_url || null,
      options: normalizeOptionsArray(row.options_json),
      option_limit: Number(row.option_limit) > 0 ? Number(row.option_limit) : 1
    }));
@@ -486,33 +704,99 @@ app.get('/api/products', async (req, res) => {
  }
 });
 
+app.get('/api/products/:id/image', async (req, res) => {
+ const productId = Number(req.params.id);
+ if (!Number.isInteger(productId) || productId <= 0) {
+   return res.status(400).json({ error: 'Valid menu item ID is required' });
+ }
+
+ let conn;
+ try {
+   await databaseReady;
+   conn = await promiseDb.getConnection();
+   const [rows] = await conn.query(
+     'SELECT image_mime_type, image_size, OCTET_LENGTH(image_data) AS legacy_image_size FROM products WHERE product_id = ? LIMIT 1',
+     [productId]
+   );
+   if (!rows.length || !rows[0].image_mime_type) {
+     return res.status(404).json({ error: 'Menu item image not found' });
+   }
+   let imageData;
+   const imageSize = Number(rows[0].image_size || 0);
+   if (imageSize > 0) {
+     imageData = await readMenuImageInChunks(conn, productId, imageSize);
+   } else if (Number(rows[0].legacy_image_size) > 0) {
+     imageData = await readLegacyMenuImageInChunks(
+       conn,
+       productId,
+       rows[0].legacy_image_size
+     );
+   }
+   if (!imageData || !imageData.length) {
+     return res.status(404).json({ error: 'Menu item image not found' });
+   }
+   res.set('Content-Type', rows[0].image_mime_type);
+   res.set('Content-Length', String(imageData.length));
+   res.set('Cache-Control', 'public, max-age=3600');
+   res.set('X-Content-Type-Options', 'nosniff');
+   return res.send(imageData);
+ } catch (err) {
+   console.error('GET /api/products/:id/image error:', err);
+   return res.status(500).json({ error: 'Could not load menu item image' });
+ } finally {
+   if (conn) conn.release();
+ }
+});
+
 
 // 2b. Toggle Product Availability (Staff Cashier & Admin)
-app.patch('/api/products/:id/availability', async (req, res) => {
+app.patch('/api/products/:id/availability', requireRoles('cashier', 'owner', 'admin'), async (req, res) => {
  const { id } = req.params;
  const isAvailable = req.body.is_available ? 1 : 0;
+ let conn;
  try {
-   const [result] = await promiseDb.query(
-     'UPDATE products SET is_available = ? WHERE product_id = ?',
-     [isAvailable, id]
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [products] = await conn.query(
+     'SELECT product_id, name, is_available FROM products WHERE product_id = ? FOR UPDATE',
+     [id]
    );
-   if (result.affectedRows === 0) {
+   if (!products.length) {
+     await conn.rollback();
      return res.status(404).json({ error: 'Menu item not found' });
    }
+   if (Number(products[0].is_available) !== isAvailable) {
+     await conn.query(
+       'UPDATE products SET is_available = ? WHERE product_id = ?',
+       [isAvailable, id]
+     );
+     await appendAuditEvent(
+       conn,
+       req.authenticatedUser,
+       'menu_item',
+       id,
+       'Menu Item Availability Changed',
+       `Marked the menu item ${isAvailable ? 'available' : 'unavailable'}.`
+     );
+   }
+   await conn.commit();
    return res.json({
      message: 'Availability updated',
      product_id: Number(id),
      is_available: isAvailable
    });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('PATCH /api/products/:id/availability error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while updating availability' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
 
 // 2c. Update Product Details / Price / Availability / Options (Admin)
-app.patch('/api/products/:id', async (req, res) => {
+app.patch('/api/products/:id', requireRoles('owner', 'admin'), async (req, res) => {
  const { id } = req.params;
  const { name, category_name, description, price, is_available, options, option_limit } = req.body;
  const numericPrice = Number(price);
@@ -527,14 +811,43 @@ app.patch('/api/products/:id', async (req, res) => {
  const limitVal = Math.max(1, Number(option_limit) || 1);
 
 
+ let conn;
  try {
-   const [result] = await promiseDb.query(
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [products] = await conn.query(
+     'SELECT name, category_name, description, price, is_available, options_json, option_limit FROM products WHERE product_id = ? FOR UPDATE',
+     [id]
+   );
+   if (!products.length) {
+     await conn.rollback();
+     return res.status(404).json({ error: 'Menu item not found' });
+   }
+   const current = products[0];
+   const changedFields = [];
+   if (String(current.name) !== String(name).trim()) changedFields.push('name');
+   if (String(current.category_name) !== catVal) changedFields.push('category');
+   if (String(current.description || '') !== descVal) changedFields.push('description');
+   if (Number(current.price) !== Number(numericPrice.toFixed(2))) changedFields.push('price');
+   if (Number(current.is_available) !== availVal) changedFields.push('availability');
+   if (String(current.options_json || '') !== String(optionsJson || '')) changedFields.push('options');
+   if (Number(current.option_limit) !== limitVal) changedFields.push('option limit');
+
+   await conn.query(
      'UPDATE products SET name = ?, category_name = ?, description = ?, price = ?, is_available = ?, options_json = ?, option_limit = ? WHERE product_id = ?',
      [String(name).trim(), catVal, descVal, numericPrice.toFixed(2), availVal, optionsJson, limitVal, id]
    );
-   if (result.affectedRows === 0) {
-     return res.status(404).json({ error: 'Menu item not found' });
+   if (changedFields.length) {
+     await appendAuditEvent(
+       conn,
+       req.authenticatedUser,
+       'menu_item',
+       id,
+       'Menu Item Updated',
+       `Updated menu item "${String(name).trim()}" (${changedFields.join(', ')}).`
+     );
    }
+   await conn.commit();
    return res.json({
      message: 'Menu item updated',
      product_id: Number(id),
@@ -547,18 +860,27 @@ app.patch('/api/products/:id', async (req, res) => {
      option_limit: limitVal
    });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('PATCH /api/products/:id error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while updating menu item' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
 
 // 2d. Add New Product (Admin)
-app.post('/api/products', async (req, res) => {
- const { sku, name, category_name, description, price, stock_quantity, is_available, options, option_limit } = req.body;
+app.post('/api/products', requireRoles('owner', 'admin'), async (req, res) => {
+ const { sku, name, category_name, description, price, stock_quantity, is_available, options, option_limit, image_data } = req.body;
  const numericPrice = Number(price);
  if (!name || !String(name).trim() || Number.isNaN(numericPrice) || numericPrice < 0) {
    return res.status(400).json({ error: 'Item name and valid price are required' });
+ }
+ let uploadedImage;
+ try {
+   uploadedImage = parseMenuImageDataUrl(image_data);
+ } catch (err) {
+   return res.status(400).json({ error: err.message });
  }
  const cleanSku = (sku && String(sku).trim()) || `MHK-${Date.now().toString().slice(-5)}`;
  const cleanCat = (category_name && String(category_name).trim()) || 'Main Dish';
@@ -570,11 +892,42 @@ app.post('/api/products', async (req, res) => {
  const limitVal = Math.max(1, Number(option_limit) || 1);
 
 
+ let conn;
  try {
-   const [result] = await promiseDb.query(
-     'INSERT INTO products (sku, name, category_name, description, price, stock_quantity, is_available, options_json, option_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-     [cleanSku, String(name).trim(), cleanCat, cleanDesc, numericPrice.toFixed(2), cleanStock, cleanAvail, optionsJson, limitVal]
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [result] = await conn.query(
+     'INSERT INTO products (sku, name, category_name, description, price, stock_quantity, is_available, options_json, option_limit, image_url, image_data, image_mime_type, image_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+     [
+       cleanSku,
+       String(name).trim(),
+       cleanCat,
+       cleanDesc,
+       numericPrice.toFixed(2),
+       cleanStock,
+       cleanAvail,
+       optionsJson,
+       limitVal,
+       null,
+       null,
+       uploadedImage?.mimeType || null,
+       uploadedImage?.buffer.length || null
+     ]
    );
+   const imageUrl = uploadedImage ? `/api/products/${result.insertId}/image` : null;
+   if (uploadedImage) {
+     await appendMenuImageInChunks(conn, result.insertId, uploadedImage.buffer);
+     await conn.query('UPDATE products SET image_url = ? WHERE product_id = ?', [imageUrl, result.insertId]);
+   }
+   await appendAuditEvent(
+     conn,
+     req.authenticatedUser,
+     'menu_item',
+     result.insertId,
+     'Menu Item Added',
+     `Added menu item "${String(name).trim()}".`
+   );
+   await conn.commit();
    return res.status(201).json({
      message: 'Menu item added',
      product_id: result.insertId,
@@ -586,27 +939,63 @@ app.post('/api/products', async (req, res) => {
      stock_quantity: cleanStock,
      is_available: cleanAvail,
      options: cleanOptions,
-     option_limit: limitVal
+     option_limit: limitVal,
+     image_url: imageUrl
    });
  } catch (err) {
+   if (conn) {
+     try {
+       await conn.rollback();
+     } catch (rollbackErr) {
+       console.error('POST /api/products rollback failed:', rollbackErr);
+     }
+   }
    console.error('POST /api/products error:', err);
-   return res.status(500).json({ error: err.sqlMessage || 'Database error while adding menu item' });
+   const errorDetails = String(err.sqlMessage || err.message || '').slice(0, 300);
+   return res.status(500).json({
+     error: 'Failed to add menu item.',
+     code: typeof err.code === 'string' ? err.code : 'DATABASE_ERROR',
+     ...(process.env.NODE_ENV === 'production' ? {} : { details: errorDetails })
+   });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
 
 // 2e. Delete a Product Permanently (Admin)
-app.delete('/api/products/:id', async (req, res) => {
+app.delete('/api/products/:id', requireRoles('owner', 'admin'), async (req, res) => {
  const { id } = req.params;
+ let conn;
  try {
-   const [result] = await promiseDb.query('DELETE FROM products WHERE product_id = ?', [id]);
-   if (result.affectedRows === 0) {
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [products] = await conn.query(
+     'SELECT name FROM products WHERE product_id = ? FOR UPDATE',
+     [id]
+   );
+   if (!products.length) {
+     await conn.rollback();
      return res.status(404).json({ error: 'Menu item not found' });
    }
+   await conn.query('DELETE FROM product_image_chunks WHERE product_id = ?', [id]);
+   await conn.query('DELETE FROM products WHERE product_id = ?', [id]);
+   await appendAuditEvent(
+     conn,
+     req.authenticatedUser,
+     'menu_item',
+     id,
+     'Menu Item Deleted',
+     `Deleted menu item "${String(products[0].name)}".`
+   );
+   await conn.commit();
    return res.json({ message: 'Menu item deleted', product_id: Number(id) });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('DELETE /api/products/:id error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while deleting menu item' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
@@ -724,6 +1113,7 @@ app.post('/api/login', async (req, res) => {
    return res.status(400).json({ error: 'Username/email and password are required' });
  }
  try {
+   await databaseReady;
    const query = `
      SELECT user_id, username, email, role, points_balance
      FROM users
@@ -738,8 +1128,16 @@ app.post('/api/login', async (req, res) => {
      return res.status(401).json({ error: 'Invalid username/email or password' });
    }
    const u = results[0];
+   await promiseDb.query('DELETE FROM user_sessions WHERE expires_at <= UTC_TIMESTAMP()');
+   const sessionToken = crypto.randomBytes(32).toString('hex');
+   const tokenHash = crypto.createHash('sha256').update(sessionToken).digest('hex');
+   await promiseDb.query(
+     'INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES (?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 12 HOUR))',
+     [tokenHash, u.user_id]
+   );
    return res.json({
      message: 'Login successful',
+     sessionToken,
      user: {
        id: u.user_id,
        user_id: u.user_id,
@@ -1041,7 +1439,7 @@ app.post('/api/payments/xendit/invoice', async (req, res) => {
  const secretKey = String(process.env.XENDIT_SECRET_KEY || '').trim();
  const frontendReturnUrl = String(process.env.FRONTEND_RETURN_URL || '').trim();
  if (!secretKey) {
-   return res.status(503).json({ error: 'Xendit payments are not configured on the server.' });
+   return res.status(503).json({ error: 'XENDIT_SECRET_KEY is missing from the backend environment.' });
  }
  if (!frontendReturnUrl) {
    return res.status(503).json({ error: 'The Xendit frontend return URL is not configured on the server.' });
@@ -1134,14 +1532,10 @@ app.post('/api/payments/xendit/invoice', async (req, res) => {
    }
 
    if (!xenditResponse.ok) {
-     console.error(
-       'Xendit invoice creation failed:',
-       xenditResponse.status,
-       invoice.error_code || '',
-       invoice.message || 'No error message returned'
-     );
+     const providerError = describeXenditError(invoice, secretKey);
+     console.error('Xendit invoice creation failed:', xenditResponse.status, providerError || 'No provider details returned');
      return res.status(502).json({
-       error: 'Xendit could not create the payment invoice. Check the Railway logs and Xendit account configuration.'
+       error: `Xendit rejected invoice creation${providerError ? ` (${providerError})` : ` (HTTP ${xenditResponse.status})`}.`
      });
    }
    if (!invoice.id || !invoice.invoice_url) {
@@ -1238,7 +1632,7 @@ app.post('/api/payments/xendit/verify', async (req, res) => {
 
  const secretKey = String(process.env.XENDIT_SECRET_KEY || '').trim();
  if (!secretKey) {
-   return res.status(503).json({ error: 'Xendit payments are not configured on the server.' });
+   return res.status(503).json({ error: 'XENDIT_SECRET_KEY is missing from the backend environment.' });
  }
 
  try {
@@ -1275,13 +1669,11 @@ app.post('/api/payments/xendit/verify', async (req, res) => {
      invoice = {};
    }
    if (!xenditResponse.ok) {
-     console.error(
-       'Xendit invoice verification failed:',
-       xenditResponse.status,
-       invoice.error_code || '',
-       invoice.message || 'No error message returned'
-     );
-     return res.status(502).json({ error: 'Could not verify the Xendit invoice.' });
+     const providerError = describeXenditError(invoice, secretKey);
+     console.error('Xendit invoice verification failed:', xenditResponse.status, providerError || 'No provider details returned');
+     return res.status(502).json({
+       error: `Xendit rejected invoice verification${providerError ? ` (${providerError})` : ` (HTTP ${xenditResponse.status})`}.`
+     });
    }
 
    const result = await applyXenditInvoiceStatus(invoice);
@@ -1384,280 +1776,6 @@ app.post('/api/payments/xendit/webhook', async (req, res) => {
 });
 
 
-// 5a-2. Dragonpay Online Payment (GCash / Maya) — Create Payment Session URL
-app.post('/api/payments/dragonpay/init', async (req, res) => {
- const { order_id, user_id, email, amount, description, qr_code_hash } = req.body;
- const numericOrderId = Number(order_id);
- const numericAmount = Number(amount);
-
-
- if (!Number.isInteger(numericOrderId) || numericOrderId <= 0) {
-   return res.status(400).json({ error: 'Valid order_id is required for Dragonpay payment' });
- }
- if (Number.isNaN(numericAmount) || numericAmount <= 0) {
-   return res.status(400).json({ error: 'Online payment amount must be greater than ₱0.00' });
- }
-
-
- try {
-   const [orderRows] = await promiseDb.query(
-     `SELECT o.*, u.email AS user_email
-      FROM orders o
-      LEFT JOIN users u ON o.user_id = u.user_id
-      WHERE o.order_id = ? LIMIT 1`,
-     [numericOrderId]
-   );
-   if (orderRows.length === 0) {
-     return res.status(404).json({ error: 'Order not found' });
-   }
-
-
-   const order = orderRows[0];
-   if (user_id && Number(order.user_id) !== Number(user_id)) {
-     return res.status(403).json({ error: 'Order does not belong to this user' });
-   }
-
-
-   const orderCode = String(qr_code_hash || order.qr_code_hash || `MHK ${numericOrderId}`).trim();
-   const customerEmail = String(email || order.user_email || 'customer@mrhungrykitchen.local').trim();
-   const formattedAmount = numericAmount.toFixed(2);
-   const txnId = `MHK-${numericOrderId}-${Date.now().toString().slice(-6)}`;
-   const descText = String(description || `Mr. Hungry Kitchen Order ${orderCode}`).replace(/:/g, ' ');
-
-
-   const frontendReturnUrl = (
-     process.env.FRONTEND_RETURN_URL ||
-     req.headers.origin ||
-     'http://localhost:4200'
-   ).replace(/\/$/, '');
-
-
-   await promiseDb.query(
-     "UPDATE orders SET payment_method = 'Online', payment_status = 'Pending', dragonpay_refno = ? WHERE order_id = ?",
-     [txnId, numericOrderId]
-   );
-
-
-   if (!hasRealDragonpayCredentials()) {
-     const mockGatewayUrl =
-       `${req.protocol}://${req.get('host')}/api/payments/dragonpay/mock-gateway` +
-       `?txnid=${encodeURIComponent(txnId)}` +
-       `&order_id=${encodeURIComponent(numericOrderId)}` +
-       `&code=${encodeURIComponent(orderCode)}` +
-       `&amount=${encodeURIComponent(formattedAmount)}` +
-       `&return_url=${encodeURIComponent(frontendReturnUrl)}`;
-
-
-     return res.json({
-       mode: 'sandbox-simulator',
-       txnid: txnId,
-       refno: txnId,
-       payment_url: mockGatewayUrl
-     });
-   }
-
-
-   const merchantId = String(process.env.DRAGONPAY_MERCHANT_ID).trim();
-   const secretKey = String(process.env.DRAGONPAY_SECRET_KEY).trim();
-   const baseUrl = String(
-     process.env.DRAGONPAY_BASE_URL || 'https://test.dragonpay.ph/Pay.aspx'
-   ).trim();
-   const ccy = 'PHP';
-
-
-   const digest = buildDragonpayDigest([
-     merchantId,
-     txnId,
-     formattedAmount,
-     ccy,
-     descText,
-     customerEmail,
-     secretKey
-   ]);
-
-
-   const dpUrl = new URL(baseUrl);
-   dpUrl.searchParams.set('merchantid', merchantId);
-   dpUrl.searchParams.set('txnid', txnId);
-   dpUrl.searchParams.set('amount', formattedAmount);
-   dpUrl.searchParams.set('ccy', ccy);
-   dpUrl.searchParams.set('description', descText);
-   dpUrl.searchParams.set('email', customerEmail);
-   dpUrl.searchParams.set('digest', digest);
-
-
-   return res.json({
-     mode: 'dragonpay-live',
-     txnid: txnId,
-     refno: txnId,
-     payment_url: dpUrl.toString()
-   });
- } catch (err) {
-   console.error('POST /api/payments/dragonpay/init error:', err);
-   return res.status(500).json({ error: err.sqlMessage || 'Failed to initialize Dragonpay payment' });
- }
-});
-
-
-// 5a-3. Local Dragonpay Sandbox Simulator Page (Active only when real credentials are not configured)
-app.get('/api/payments/dragonpay/mock-gateway', (req, res) => {
- const txnid = String(req.query.txnid || '');
- const orderId = String(req.query.order_id || '');
- const code = String(req.query.code || '');
- const amount = String(req.query.amount || '0.00');
- const returnUrl = String(req.query.return_url || 'http://localhost:4200');
- const callbackBase = `${req.protocol}://${req.get('host')}/api/payments/dragonpay/return`;
-
-
- res.setHeader('Content-Type', 'text/html; charset=utf-8');
- return res.send(`<!doctype html>
-<html lang="en">
-<head>
- <meta charset="utf-8" />
- <meta name="viewport" content="width=device-width,initial-scale=1" />
- <title>Dragonpay Sandbox — GCash / Maya Checkout</title>
- <style>
-   body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:1rem}
-   .card{width:100%;max-width:420px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:1.5rem;box-shadow:0 20px 45px rgba(0,0,0,.45)}
-   .badge{display:inline-block;padding:4px 10px;border-radius:999px;background:rgba(59,130,246,.2);color:#93c5fd;font-size:12px;font-weight:700}
-   h1{font-size:1.2rem;margin:.75rem 0 .25rem}
-   .meta{font-size:.85rem;color:#94a3b8;line-height:1.5;margin-bottom:1.25rem}
-   .amt{font-size:1.75rem;font-weight:800;color:#fde68a;margin:.5rem 0 1.25rem}
-   .btns{display:flex;flex-direction:column;gap:.65rem}
-   a.btn{display:block;text-align:center;text-decoration:none;padding:.75rem 1rem;border-radius:10px;font-weight:700;font-size:.9rem}
-   .ok{background:#10b981;color:#052e16}
-   .pend{background:#f59e0b;color:#1c1917}
-   .fail{background:#ef4444;color:#fff}
- </style>
-</head>
-<body>
- <div class="card">
-   <span class="badge">Dragonpay Sandbox (GCash / Maya)</span>
-   <h1>Mr. Hungry Kitchen</h1>
-   <div class="meta">
-     Order Code: <strong>${code}</strong> (#${orderId})<br/>
-     Reference No: <strong>${txnid}</strong>
-   </div>
-   <div class="amt">₱${Number(amount).toFixed(2)}</div>
-   <div class="btns">
-     <a class="btn ok" href="${callbackBase}?txnid=${encodeURIComponent(txnid)}&refno=${encodeURIComponent(txnid)}&status=S&return_url=${encodeURIComponent(returnUrl)}">Complete Payment (GCash / Maya — Paid)</a>
-     <a class="btn pend" href="${callbackBase}?txnid=${encodeURIComponent(txnid)}&refno=${encodeURIComponent(txnid)}&status=P&return_url=${encodeURIComponent(returnUrl)}">Keep Pending</a>
-     <a class="btn fail" href="${callbackBase}?txnid=${encodeURIComponent(txnid)}&refno=${encodeURIComponent(txnid)}&status=F&return_url=${encodeURIComponent(returnUrl)}">Simulate Cancelled / Failed Payment</a>
-   </div>
- </div>
-</body>
-</html>`);
-});
-
-
-// 5a-4. Dragonpay Return & Postback Handler
-async function processDragonpayStatusUpdate(params) {
- const txnid = String(params.txnid || '').trim();
- const refno = String(params.refno || txnid || '').trim();
- const statusCode = String(params.status || '').trim().toUpperCase();
- const message = String(params.message || '').trim();
- const incomingDigest = String(params.digest || '').trim().toLowerCase();
-
-
- let orderIdFromTxn = null;
- const match = txnid.match(/^MHK-(\d+)-/);
- if (match) {
-   orderIdFromTxn = Number(match[1]);
- }
-
-
- if (hasRealDragonpayCredentials() && incomingDigest) {
-   const secretKey = String(process.env.DRAGONPAY_SECRET_KEY).trim();
-   const expectedDigest = buildDragonpayDigest([txnid, refno, statusCode, message, secretKey]).toLowerCase();
-   if (incomingDigest !== expectedDigest) {
-     throw new Error('Invalid Dragonpay digest signature');
-   }
- }
-
-
- const mappedStatus =
-   statusCode === 'S'
-     ? 'Paid'
-     : statusCode === 'F' || statusCode === 'V' || statusCode === 'R'
-       ? 'Failed'
-       : 'Pending';
-
-
- let rows = [];
- if (txnid) {
-   const [byRef] = await promiseDb.query(
-     'SELECT * FROM orders WHERE dragonpay_refno = ? LIMIT 1',
-     [txnid]
-   );
-   rows = byRef;
- }
- if (rows.length === 0 && orderIdFromTxn) {
-   const [byId] = await promiseDb.query(
-     'SELECT * FROM orders WHERE order_id = ? LIMIT 1',
-     [orderIdFromTxn]
-   );
-   rows = byId;
- }
-
-
- if (rows.length === 0) {
-   return { mappedStatus, order: null, refno };
- }
-
-
- const order = rows[0];
- await promiseDb.query(
-   "UPDATE orders SET payment_method = 'Online', payment_status = ?, dragonpay_refno = ? WHERE order_id = ?",
-   [mappedStatus, refno || txnid, order.order_id]
- );
-
-
- const [updatedRows] = await promiseDb.query('SELECT * FROM orders WHERE order_id = ? LIMIT 1', [order.order_id]);
- return {
-   mappedStatus,
-   order: hydrateOrderRow(updatedRows[0]),
-   refno: refno || txnid
- };
-}
-
-
-app.get('/api/payments/dragonpay/return', async (req, res) => {
- const frontendReturnUrl = (
-   String(req.query.return_url || process.env.FRONTEND_RETURN_URL || 'http://localhost:4200')
- ).trim();
-
-
- try {
-   const { mappedStatus, order, refno } = await processDragonpayStatusUpdate(req.query);
-   const redirectTarget = new URL(frontendReturnUrl);
-   redirectTarget.searchParams.set('dp_status', mappedStatus);
-   if (refno) redirectTarget.searchParams.set('dp_refno', refno);
-   if (order && order.qr_code_hash) {
-     redirectTarget.searchParams.set('dp_code', order.qr_code_hash);
-   }
-   return res.redirect(302, redirectTarget.toString());
- } catch (err) {
-   console.error('GET /api/payments/dragonpay/return error:', err);
-   const redirectTarget = new URL(frontendReturnUrl);
-   redirectTarget.searchParams.set('dp_status', 'Failed');
-   return res.redirect(302, redirectTarget.toString());
- }
-});
-
-
-app.post('/api/payments/dragonpay/postback', async (req, res) => {
- try {
-   await processDragonpayStatusUpdate({ ...req.query, ...req.body });
-   res.setHeader('Content-Type', 'text/plain');
-   return res.status(200).send('result=OK');
- } catch (err) {
-   console.error('POST /api/payments/dragonpay/postback error:', err);
-   res.setHeader('Content-Type', 'text/plain');
-   return res.status(400).send('result=FAIL');
- }
-});
-
-
 // 5b. Lookup Order by Code ("MHK 274") OR List Customer / Archived Orders
 app.get('/api/orders', async (req, res) => {
  const { code, user_id, archived } = req.query;
@@ -1738,17 +1856,39 @@ app.get('/api/orders', async (req, res) => {
  }
 });
 
-app.patch('/api/orders/:id/scan', async (req, res) => {
+app.patch('/api/orders/:id/scan', requireRoles('cashier', 'owner', 'admin'), async (req, res) => {
  const orderId = Number(req.params.id);
  if (!Number.isInteger(orderId) || orderId <= 0) {
    return res.status(400).json({ error: 'Valid order ID is required' });
  }
 
+ let conn;
  try {
-   await promiseDb.query(
-     'UPDATE orders SET qr_scanned = 1, qr_scanned_at = COALESCE(qr_scanned_at, NOW()) WHERE order_id = ?',
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [orders] = await conn.query(
+     'SELECT qr_scanned, qr_code_hash FROM orders WHERE order_id = ? FOR UPDATE',
      [orderId]
    );
+   if (!orders.length) {
+     await conn.rollback();
+     return res.status(404).json({ error: 'Order not found' });
+   }
+   if (Number(orders[0].qr_scanned) !== 1) {
+     await conn.query(
+       'UPDATE orders SET qr_scanned = 1, qr_scanned_at = COALESCE(qr_scanned_at, NOW()) WHERE order_id = ?',
+       [orderId]
+     );
+     await appendAuditEvent(
+       conn,
+       req.authenticatedUser,
+       'order',
+       orderId,
+       'Order QR Scanned',
+       `Scanned order #${orderId} (${String(orders[0].qr_code_hash || orderId)}).`
+     );
+   }
+   await conn.commit();
    const [rows] = await promiseDb.query(
      `SELECT o.*, u.username
       FROM orders o
@@ -1756,19 +1896,19 @@ app.patch('/api/orders/:id/scan', async (req, res) => {
       WHERE o.order_id = ?`,
      [orderId]
    );
-   if (rows.length === 0) {
-     return res.status(404).json({ error: 'Order not found' });
-   }
    return res.json({ order: hydrateOrderRow(rows[0]) });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('PATCH /api/orders/:id/scan error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while marking order as scanned' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
 
 // 5c. Archive / Restore Order (Awards Loyalty Points Once When Completed & Archived)
-app.patch('/api/orders/:id/archive', async (req, res) => {
+app.patch('/api/orders/:id/archive', requireRoles('cashier', 'owner', 'admin'), async (req, res) => {
  const orderId = Number(req.params.id);
  const isArchived = req.body.is_archived ? 1 : 0;
  if (!Number.isInteger(orderId) || orderId <= 0) {
@@ -1793,12 +1933,19 @@ app.patch('/api/orders/:id/archive', async (req, res) => {
 
    const order = orderRows[0];
    let awardedPointsNow = 0;
+   let resultingPaymentStatus = order.payment_status;
+   let resultingPointsEarned = Number(order.points_earned || 0);
+   let resultingPointsAwarded = Number(order.points_awarded) === 1 ? 1 : 0;
 
 
    if (isArchived === 1) {
      const earned = Number(order.points_earned || 0) > 0
        ? Number(order.points_earned)
        : calculateEarnedPoints(order.total_amount);
+     resultingPointsEarned = earned;
+     resultingPointsAwarded = 1;
+     resultingPaymentStatus =
+       String(order.payment_status || '').toLowerCase() === 'failed' ? 'Failed' : 'Paid';
 
 
      const alreadyAwarded = Number(order.points_awarded) === 1;
@@ -1828,6 +1975,25 @@ app.patch('/api/orders/:id/archive', async (req, res) => {
      );
    }
 
+   const resultingStatus = isArchived === 1 ? 'Completed' : 'Pending';
+   if (
+     Number(order.is_archived) !== isArchived ||
+     String(order.status || '') !== resultingStatus ||
+     String(order.payment_status || '') !== String(resultingPaymentStatus || '') ||
+     Number(order.points_earned || 0) !== resultingPointsEarned ||
+     Number(order.points_awarded || 0) !== resultingPointsAwarded
+   ) {
+     await appendAuditEvent(
+       conn,
+       req.authenticatedUser,
+       'order',
+       orderId,
+       'Order Status Changed',
+       isArchived === 1
+         ? `Marked order #${orderId} completed and archived.`
+         : `Restored order #${orderId} to pending and removed it from the archive.`
+     );
+   }
 
    await conn.commit();
 
@@ -1859,17 +2025,37 @@ app.patch('/api/orders/:id/archive', async (req, res) => {
 
 
 // 5d. Delete Order Permanently
-app.delete('/api/orders/:id', async (req, res) => {
+app.delete('/api/orders/:id', requireRoles('cashier', 'owner', 'admin'), async (req, res) => {
  const { id } = req.params;
+ let conn;
  try {
-   const [result] = await promiseDb.query('DELETE FROM orders WHERE order_id = ?', [id]);
-   if (result.affectedRows === 0) {
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [orders] = await conn.query(
+     'SELECT qr_code_hash FROM orders WHERE order_id = ? FOR UPDATE',
+     [id]
+   );
+   if (!orders.length) {
+     await conn.rollback();
      return res.status(404).json({ error: 'Order not found' });
    }
+   await conn.query('DELETE FROM orders WHERE order_id = ?', [id]);
+   await appendAuditEvent(
+     conn,
+     req.authenticatedUser,
+     'order',
+     id,
+     'Order Deleted',
+     `Deleted order #${id}${orders[0].qr_code_hash ? ` (${orders[0].qr_code_hash})` : ''}.`
+   );
+   await conn.commit();
    return res.json({ message: 'Order deleted', order_id: Number(id) });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('DELETE /api/orders/:id error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while deleting order' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
@@ -1966,67 +2152,139 @@ app.get('/api/reservations', async (req, res) => {
 
 
 // 8. Accept or Reject a Reservation (Cashier / Admin)
-app.patch('/api/reservations/:id/status', async (req, res) => {
+app.patch('/api/reservations/:id/status', requireRoles('cashier', 'owner', 'admin'), async (req, res) => {
  const { id } = req.params;
  const { status } = req.body;
  if (!['Pending', 'Accepted', 'Rejected'].includes(status)) {
    return res.status(400).json({ error: 'Invalid status value' });
  }
+ let conn;
  try {
-   const [result] = await promiseDb.query(
-     'UPDATE reservations SET status = ? WHERE reservation_id = ?',
-     [status, id]
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [reservations] = await conn.query(
+     'SELECT status FROM reservations WHERE reservation_id = ? FOR UPDATE',
+     [id]
    );
-   if (result.affectedRows === 0) {
+   if (!reservations.length) {
+     await conn.rollback();
      return res.status(404).json({ error: 'Reservation not found' });
    }
+   if (String(reservations[0].status) !== status) {
+     await conn.query(
+       'UPDATE reservations SET status = ? WHERE reservation_id = ?',
+       [status, id]
+     );
+     await appendAuditEvent(
+       conn,
+       req.authenticatedUser,
+       'reservation',
+       id,
+       'Reservation Status Changed',
+       `Changed reservation #${id} to ${status}.`
+     );
+   }
+   await conn.commit();
    return res.json({ message: `Reservation marked as ${status}`, reservation_id: Number(id), status });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('PATCH /api/reservations/:id/status error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while updating status' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
 
 // 9. Archive or Restore a Reservation (Cashier / Admin)
-app.patch('/api/reservations/:id/archive', async (req, res) => {
+app.patch('/api/reservations/:id/archive', requireRoles('cashier', 'owner', 'admin'), async (req, res) => {
  const { id } = req.params;
  const isArchived = req.body.is_archived ? 1 : 0;
+ let conn;
  try {
-   const [result] = await promiseDb.query(
-     'UPDATE reservations SET is_archived = ? WHERE reservation_id = ?',
-     [isArchived, id]
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [reservations] = await conn.query(
+     'SELECT is_archived FROM reservations WHERE reservation_id = ? FOR UPDATE',
+     [id]
    );
-   if (result.affectedRows === 0) {
+   if (!reservations.length) {
+     await conn.rollback();
      return res.status(404).json({ error: 'Reservation not found' });
    }
+   if (Number(reservations[0].is_archived) !== isArchived) {
+     await conn.query(
+       'UPDATE reservations SET is_archived = ? WHERE reservation_id = ?',
+       [isArchived, id]
+     );
+     await appendAuditEvent(
+       conn,
+       req.authenticatedUser,
+       'reservation',
+       id,
+       isArchived ? 'Reservation Archived' : 'Reservation Restored',
+       isArchived
+         ? `Archived reservation #${id}.`
+         : `Restored reservation #${id} from the archive.`
+     );
+   }
+   await conn.commit();
    return res.json({
      message: isArchived ? 'Reservation archived' : 'Reservation restored',
      reservation_id: Number(id),
      is_archived: isArchived
    });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('PATCH /api/reservations/:id/archive error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while archiving reservation' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
 
 // 10. Delete a Reservation Permanently (Cashier / Admin)
-app.delete('/api/reservations/:id', async (req, res) => {
+app.delete('/api/reservations/:id', requireRoles('cashier', 'owner', 'admin'), async (req, res) => {
  const { id } = req.params;
+ let conn;
  try {
-   const [result] = await promiseDb.query('DELETE FROM reservations WHERE reservation_id = ?', [id]);
-   if (result.affectedRows === 0) {
+   conn = await promiseDb.getConnection();
+   await conn.beginTransaction();
+   const [reservations] = await conn.query(
+     'SELECT reservation_id FROM reservations WHERE reservation_id = ? FOR UPDATE',
+     [id]
+   );
+   if (!reservations.length) {
+     await conn.rollback();
      return res.status(404).json({ error: 'Reservation not found' });
    }
+   await conn.query('DELETE FROM reservations WHERE reservation_id = ?', [id]);
+   await appendAuditEvent(
+     conn,
+     req.authenticatedUser,
+     'reservation',
+     id,
+     'Reservation Deleted',
+     `Deleted reservation #${id}.`
+   );
+   await conn.commit();
    return res.json({ message: 'Reservation deleted', reservation_id: Number(id) });
  } catch (err) {
+   if (conn) await conn.rollback();
    console.error('DELETE /api/reservations/:id error:', err);
    return res.status(500).json({ error: err.sqlMessage || 'Database error while deleting reservation' });
+ } finally {
+   if (conn) conn.release();
  }
 });
 
+app.use((err, req, res, next) => {
+ if (err?.type === 'entity.too.large') {
+   return res.status(413).json({ error: 'Request body is too large. Dish photos must be 5 MB or smaller.' });
+ }
+ return next(err);
+});
 
 // Start Server
 databaseReady.catch(err => {
