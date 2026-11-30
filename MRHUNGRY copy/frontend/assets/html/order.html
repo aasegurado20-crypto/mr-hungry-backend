@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MR HUNGRY KITCHEN - Order System</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="../assets/css/order.css">
+</head>
+<body class="flex flex-col h-screen overflow-hidden">
+
+    <!-- HEADER -->
+    <header class="text-white shadow-md flex-shrink-0 z-10 border-b-4 border-amber-600">
+        <div class="max-w-7xl mx-auto px-4 py-3 flex flex-col sm:flex-row justify-between items-center gap-3">
+            <div class="flex items-center gap-3">
+                <div class="bg-amber-600 p-2.5 rounded-xl text-white text-2xl font-black">
+                    <i class="fa-solid fa-utensils"></i>
+                </div>
+                <div>
+                    <h1 class="text-xl sm:text-2xl font-black tracking-tight">
+                        MR HUNGRY <span class="text-amber-500">KITCHEN</span>
+                    </h1>
+                    <p class="text-xs text-slate-300">Satisfy Every Craving &bull; 11:00 AM - 11:00 PM</p>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-3">
+                <div class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-stone-900 border border-amber-500/30 text-amber-100 text-xs sm:text-sm">
+                    <i class="fa-solid fa-user text-amber-300"></i>
+                    <span id="pos-header-username" class="font-bold text-stone-200">Guest User</span>
+                </div>
+                <a href="homepage.html" class="px-3.5 py-1.5 rounded-xl bg-stone-800 hover:bg-stone-700 text-amber-200 text-xs font-bold">
+                    <i class="fa-solid fa-arrow-left mr-1"></i> Back to Home
+                </a>
+            </div>
+        </div>
+    </header>
+
+    <!-- MAIN POS CONTAINER -->
+    <div class="flex-1 flex overflow-hidden max-w-7xl w-full mx-auto p-2 sm:p-4 gap-4">
+        
+        <!-- MENU PANEL -->
+        <main class="flex-1 flex flex-col rounded-2xl overflow-hidden">
+            <div class="p-3 border-b border-amber-500/20 bg-[#17120d] flex-shrink-0 space-y-3">
+                <div class="relative">
+                    <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"></i>
+                    <input type="text" id="search-input" onkeyup="filterMenuItems()" placeholder="Search menu items..." class="w-full pl-9 pr-4 py-2 text-sm border rounded-xl outline-none">
+                </div>
+                <div class="flex gap-2 overflow-x-auto pb-1" id="categories-container"></div>
+            </div>
+
+            <div class="flex-1 overflow-y-auto p-3 sm:p-4">
+                <div id="menu-grid" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3"></div>
+            </div>
+        </main>
+
+        <!-- CART SIDEBAR -->
+        <aside id="cart-sidebar" class="w-full sm:w-96 flex flex-col">
+            <div class="p-4 border-b border-amber-500/20 bg-stone-900 text-white rounded-t-2xl flex items-center justify-between">
+                <h2 class="font-bold text-base"><i class="fa-solid fa-receipt text-amber-400 mr-2"></i> Current Order</h2>
+            </div>
+            <div id="cart-items-list" class="flex-1 overflow-y-auto p-4 divide-y divide-amber-500/10"></div>
+            <div id="cart-summary-footer" class="p-4 border-t border-amber-500/20 bg-[#120e0a] rounded-b-2xl hidden">
+                <div class="flex justify-between text-base font-black text-amber-400 mb-4">
+                    <span>Total Amount</span>
+                    <span id="summary-total">₱0.00</span>
+                </div>
+                <button onclick="openCheckoutModal()" class="w-full py-3 bg-amber-600 hover:bg-amber-500 text-white font-extrabold rounded-xl transition">
+                    Checkout & Print Receipt
+                </button>
+            </div>
+        </aside>
+    </div>
+
+    <!-- MODAL: FLAVORS -->
+    <div id="modifier-modal" class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-[#17120d] border border-amber-500/30 rounded-2xl max-w-md w-full p-6 text-stone-100">
+            <h3 id="modal-item-name" class="text-lg font-bold text-amber-100">Item Name</h3>
+            <p id="modal-item-price" class="text-sm font-semibold text-amber-400 mb-4">₱0.00</p>
+            <div id="modal-options-container" class="space-y-3 mb-6"></div>
+            <div class="flex items-center justify-between border-t border-amber-500/20 pt-4">
+                <button onclick="confirmModifierAdd()" class="w-full py-2.5 bg-amber-500 text-black font-bold rounded-xl">Add to Order</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL: RECEIPT & QR CODE -->
+    <div id="checkout-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-[#17120d] border border-amber-500/30 rounded-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div class="p-4 bg-stone-900 text-white flex justify-between items-center border-b border-amber-500/20">
+                <h3 class="font-bold">Customer Receipt Preview</h3>
+                <button onclick="closeCheckoutModal()" class="text-stone-400 text-xl">&times;</button>
+            </div>
+            <div class="flex-1 overflow-y-auto p-6" id="printable-receipt">
+                <div class="customer-receipt p-6 rounded-xl text-center font-mono text-xs space-y-4">
+                    <h2 class="text-xl font-semibold tracking-[.18em]" style="font-family:Georgia,serif">MR HUNGRY KITCHEN</h2>
+                    <p class="text-[10px]">CUSTOMER ORDER RECEIPT</p>
+                    <div class="rounded-xl p-4 bg-[#100d09] border border-amber-500/30">
+                        <img id="payment-qr" class="w-40 h-40 mx-auto bg-white p-2 rounded-lg" src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=MR%20HUNGRY%20KITCHEN%20PAYMENT" />
+                    </div>
+                    <div id="receipt-items-list" class="space-y-2 text-left"></div>
+                    <div class="border-t border-dashed border-amber-500/30 pt-3 text-[10px]">
+                        <p class="font-semibold">Thank you for dining with us!</p>
+                        <p class="mt-1">Please show this qr code to the cashier.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="../assets/js/order.js"></script>
+</body>
+</html>

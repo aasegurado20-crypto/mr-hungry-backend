@@ -1,0 +1,57 @@
+:root { 
+    --mh-gold: #d8b36a; 
+    --mh-gold-soft: #f0d69b; 
+    --mh-bg: #100d09; 
+    --mh-line: rgba(216, 179, 106, 0.22); 
+}
+
+body { 
+    background: #0a0705 !important; 
+    color: #f4eee3 !important; 
+    font-family: 'Inter', sans-serif;
+}
+
+header { 
+    background: rgba(12,9,6,.96) !important; 
+    border-bottom: 1px solid rgba(216, 179, 106, 0.45) !important; 
+}
+
+main, #cart-sidebar { 
+    background: rgba(24, 19, 14, 0.94) !important; 
+    border: 1px solid var(--mh-line) !important; 
+    border-radius: 16px !important; 
+}
+
+#categories-container { 
+    background: #17120d !important; 
+}
+
+#search-input { 
+    background: #0e0b08 !important; 
+    border-color: #554326 !important; 
+    color: #f6ecdc !important; 
+}
+
+#menu-grid > div { 
+    background: linear-gradient(160deg, #211910, #15100b) !important; 
+    border: 1px solid rgba(216, 179, 106, 0.18) !important; 
+    border-radius: 15px !important; 
+    padding: 18px !important; 
+}
+
+/* CUSTOMER RECEIPT DARK THEME */
+#printable-receipt .customer-receipt { 
+    background: #19140f !important; 
+    color: #f4eee3 !important; 
+    border: 1px solid rgba(216, 179, 106, 0.4) !important; 
+    box-shadow: 0 10px 35px rgba(0,0,0,0.4) !important; 
+}
+
+#printable-receipt .customer-receipt p, 
+#printable-receipt .customer-receipt span { 
+    color: #f4eee3 !important; 
+}
+
+#printable-receipt .customer-receipt h2 { 
+    color: #f5ead7 !important; 
+}

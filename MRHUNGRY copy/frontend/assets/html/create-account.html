@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MR HUNGRY KITCHEN - Sign Up</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="../assets/css/create-account.css">
+</head>
+<body class="flex items-center justify-center min-h-screen p-4">
+
+    <div class="auth-glass-card w-full max-w-md rounded-3xl p-6 sm:p-9 relative text-stone-200 shadow-2xl">
+        <div class="flex items-center justify-between mb-4">
+            <a href="welcome.html" class="text-xs text-amber-300 hover:text-amber-100 flex items-center gap-1">
+                <i class="fa-solid fa-arrow-left text-[10px]"></i> Back
+            </a>
+            <span class="text-xs text-stone-400 uppercase tracking-widest font-semibold">Sign Up</span>
+        </div>
+
+        <div class="text-center mb-5">
+            <h2 class="text-lg sm:text-xl font-serif text-stone-100">Create Your Account</h2>
+            <p class="text-xs text-stone-400 mt-0.5">Join us and enjoy delicious meals!</p>
+        </div>
+
+        <form onsubmit="handleSignUp(event)" class="space-y-3">
+            <div class="auth-input-field rounded-full flex items-center px-4 py-2.5">
+                <i class="fa-regular fa-envelope text-stone-400 text-sm w-5"></i>
+                <input type="email" id="signup-email" required placeholder="Enter your email" class="bg-transparent border-none outline-none text-xs sm:text-sm text-stone-100 placeholder-stone-500 w-full ml-2">
+            </div>
+
+            <div class="auth-input-field rounded-full flex items-center px-4 py-2.5">
+                <i class="fa-regular fa-user text-stone-400 text-sm w-5"></i>
+                <input type="text" id="signup-username" required placeholder="Enter your username" class="bg-transparent border-none outline-none text-xs sm:text-sm text-stone-100 placeholder-stone-500 w-full ml-2">
+            </div>
+
+            <div class="auth-input-field rounded-full flex items-center px-4 py-2.5 relative">
+                <i class="fa-solid fa-lock text-stone-400 text-sm w-5"></i>
+                <input type="password" id="signup-password" required placeholder="Enter your password" class="bg-transparent border-none outline-none text-xs sm:text-sm text-stone-100 placeholder-stone-500 w-full ml-2 pr-6">
+                <button type="button" onclick="togglePasswordVisibility('signup-password', this)" class="absolute right-4 text-stone-400 hover:text-stone-200">
+                    <i class="fa-regular fa-eye-slash text-xs"></i>
+                </button>
+            </div>
+
+            <div class="auth-input-field rounded-full flex items-center px-4 py-2.5 relative">
+                <i class="fa-solid fa-lock text-stone-400 text-sm w-5"></i>
+                <input type="password" id="signup-confirm-password" required placeholder="Confirm your password" class="bg-transparent border-none outline-none text-xs sm:text-sm text-stone-100 placeholder-stone-500 w-full ml-2 pr-6">
+                <button type="button" onclick="togglePasswordVisibility('signup-confirm-password', this)" class="absolute right-4 text-stone-400 hover:text-stone-200">
+                    <i class="fa-regular fa-eye-slash text-xs"></i>
+                </button>
+            </div>
+
+            <button type="submit" class="auth-gold-button w-full py-3 rounded-full text-sm font-semibold mt-4">
+                Sign Up
+            </button>
+        </form>
+
+        <div class="mt-5 text-center text-xs text-stone-400 flex items-center justify-center gap-2">
+            <span class="w-10 h-[1px] bg-stone-700/60"></span>
+            <span>Already have an account? <a href="login.html" class="text-amber-400 hover:underline font-semibold ml-0.5">Log in</a></span>
+            <span class="w-10 h-[1px] bg-stone-700/60"></span>
+        </div>
+    </div>
+
+    <script src="../assets/js/create-account.js"></script>
+</body>
+</html>

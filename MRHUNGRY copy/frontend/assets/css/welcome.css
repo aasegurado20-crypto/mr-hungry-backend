@@ -1,0 +1,50 @@
+/* Welcome / Auth Landing Background & Styles */
+body {
+    background: 
+        radial-gradient(circle at 18% 50%, rgba(230, 145, 50, 0.32), transparent 38%),
+        radial-gradient(circle at 82% 38%, rgba(210, 125, 40, 0.25), transparent 45%),
+        radial-gradient(ellipse at 50% 10%, rgba(160, 95, 30, 0.38), transparent 55%),
+        radial-gradient(circle at 50% 85%, rgba(140, 70, 20, 0.28), transparent 50%),
+        linear-gradient(135deg, #060403 0%, #150f09 50%, #070503 100%) !important;
+    background-attachment: fixed !important;
+    color: #f7eedd;
+    font-family: 'Inter', sans-serif;
+}
+
+.auth-glass-card {
+    background: rgba(20, 14, 10, 0.78);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid rgba(216, 179, 106, 0.35);
+    box-shadow: 0 30px 60px rgba(0, 0, 0, 0.85), inset 0 0 25px rgba(216, 179, 106, 0.05);
+}
+
+.auth-gold-button {
+    background: linear-gradient(180deg, #dfbe7d 0%, #a77b35 100%);
+    color: #1a1208;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    transition: all 0.25s ease;
+    box-shadow: 0 6px 20px rgba(167, 123, 53, 0.35);
+}
+
+.auth-gold-button:hover {
+    background: linear-gradient(180deg, #f3d79b 0%, #bd8e44 100%);
+    box-shadow: 0 8px 25px rgba(216, 179, 106, 0.5);
+    transform: translateY(-1px);
+}
+
+.auth-choice-outline-button {
+    background: rgba(15, 11, 8, 0.65);
+    border: 1px solid rgba(216, 179, 106, 0.4);
+    color: #f0d69b;
+    font-weight: 600;
+    transition: all 0.25s ease;
+}
+
+.auth-choice-outline-button:hover {
+    background: rgba(216, 179, 106, 0.12);
+    border-color: #d8b36a;
+    color: #ffffff;
+    transform: translateY(-1px);
+}

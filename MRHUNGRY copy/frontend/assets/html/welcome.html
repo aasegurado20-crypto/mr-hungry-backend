@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MR HUNGRY KITCHEN - Welcome</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="../assets/css/welcome.css">
+</head>
+<body class="flex items-center justify-center min-h-screen p-4 overflow-y-auto">
+
+    <div class="auth-glass-card w-full max-w-md rounded-3xl p-6 sm:p-9 relative text-stone-200 shadow-2xl">
+        <!-- Brand Header -->
+        <div class="text-center mb-5">
+            <div class="inline-flex items-center justify-center w-16 h-16 text-amber-300 mb-2">
+                <svg class="w-14 h-14" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path d="M20 32C16 32 14 27 16 23C18 19 23 18 26 21C27 15 37 13 41 19C45 16 50 19 50 23C52 27 48 32 44 32" stroke-linecap="round"/>
+                    <path d="M19 32H45V38C45 40 43.5 41 41 41H23C20.5 41 19 40 19 38V32Z" stroke-linecap="round"/>
+                    <path d="M28 27V30M30 27V30M32 27V30M28 30C28 32 32 32 32 30" stroke-linecap="round"/>
+                    <path d="M37 27V31C37 31 39 30 39 28C39 27 37 27 37 27Z" stroke-linecap="round"/>
+                </svg>
+            </div>
+            <h1 class="text-2xl sm:text-3xl font-serif tracking-[0.2em] text-amber-100 uppercase">MR HUNGRY</h1>
+            <div class="text-xs tracking-[0.45em] text-amber-300/90 font-light my-1 uppercase">K I T C H E N</div>
+
+            <div class="flex items-center justify-center gap-3 my-3">
+                <span class="w-24 h-[1px] bg-gradient-to-r from-transparent via-amber-400/40 to-transparent"></span>
+                <i class="fa-solid fa-star text-[7px] text-amber-300"></i>
+                <span class="w-24 h-[1px] bg-gradient-to-r from-transparent via-amber-400/40 to-transparent"></span>
+            </div>
+        </div>
+
+        <!-- Choice Gateway Screen -->
+        <div class="text-center mb-7">
+            <h2 class="text-lg sm:text-xl font-serif italic text-amber-100">Good Food. <span class="italic font-light">Good Mood.</span></h2>
+            <p class="text-xs text-stone-400 mt-1 tracking-wide">Choose an option to get started</p>
+        </div>
+
+        <div class="space-y-4">
+            <a href="create-account.html" class="auth-gold-button w-full py-3.5 px-6 rounded-full flex items-center justify-between text-sm sm:text-base font-medium">
+                <div class="flex items-center gap-3">
+                    <i class="fa-solid fa-user-plus text-base"></i>
+                    <span>Create Account</span>
+                </div>
+                <i class="fa-solid fa-chevron-right text-xs"></i>
+            </a>
+
+            <a href="login.html" class="auth-choice-outline-button w-full py-3.5 px-6 rounded-full flex items-center justify-between text-sm sm:text-base">
+                <div class="flex items-center gap-3">
+                    <i class="fa-solid fa-arrow-right-to-bracket text-base"></i>
+                    <span>Log In</span>
+                </div>
+                <i class="fa-solid fa-chevron-right text-xs"></i>
+            </a>
+        </div>
+
+        <div class="mt-8 pt-4 border-t border-amber-500/20 text-center">
+            <button onclick="continueAsGuest()" class="text-xs text-stone-400 hover:text-amber-200 transition">
+                Continue as Guest <i class="fa-solid fa-arrow-right text-[10px] ml-1"></i>
+            </button>
+        </div>
+    </div>
+
+    <script src="../assets/js/welcome.js"></script>
+</body>
+</html>

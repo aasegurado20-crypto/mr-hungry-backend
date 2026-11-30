@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MR HUNGRY KITCHEN - Home</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="../assets/css/homepage.css">
+</head>
+<body class="min-h-screen flex flex-col justify-between px-5 py-8 sm:px-10">
+
+    <!-- Header Section -->
+    <div class="w-full max-w-6xl mx-auto flex items-center justify-between gap-4 border-b border-amber-200/20 pb-5">
+        <div class="text-amber-100">
+            <div class="text-xs tracking-[.35em] text-amber-400">WELCOME TO</div>
+            <div class="mt-1 text-xl sm:text-2xl font-bold tracking-[.16em]" style="font-family:Georgia,serif">MR HUNGRY KITCHEN</div>
+        </div>
+        
+        <div class="flex items-center gap-3">
+            <div class="flex items-center gap-2 text-stone-200 text-xs sm:text-sm">
+                <div class="w-8 h-8 rounded-full bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 font-bold">
+                    <i class="fa-solid fa-user"></i>
+                </div>
+                <span id="user-display-name" class="font-semibold text-amber-100">Guest User</span>
+            </div>
+            <button onclick="promptLogout()" class="px-3 py-1.5 rounded-lg border border-red-500/40 text-red-300 hover:bg-red-500/10 text-xs font-semibold transition flex items-center gap-1.5">
+                <i class="fa-solid fa-right-from-bracket"></i>
+                <span>Log Out</span>
+            </button>
+        </div>
+    </div>
+    
+    <!-- Navigation Tabs -->
+    <nav class="mh-landing-nav flex flex-wrap justify-center gap-1 sm:gap-5 mt-8">
+        <button onclick="showWebsitePage('about')">ABOUT</button>
+        <button onclick="showWebsitePage('menus')">MENUS</button>
+        <button onclick="openReservationModal()">RESERVATIONS</button>
+        <button onclick="showWebsitePage('events')">EVENTS</button>
+        <button onclick="showWebsitePage('contact')">CONTACT</button>
+    </nav>
+    
+    <!-- Dynamic Hero / Content Container -->
+    <div id="mh-home-content" class="flex-1 flex flex-col items-center justify-center text-center py-16 sm:py-24">
+        <div class="text-amber-400 text-xs sm:text-sm tracking-[.4em] mb-5">GOOD FOOD • GOOD MOOD</div>
+        <h1 class="text-4xl sm:text-6xl lg:text-7xl text-amber-100 leading-tight" style="font-family:Georgia,serif">Satisfy Every<br><span class="italic text-[#c9b69a]">Craving.</span></h1>
+        <p class="mt-6 max-w-xl text-stone-300 leading-7">Discover your favorites, gather with friends, and enjoy delicious food at MR HUNGRY KITCHEN.</p>
+        <div class="flex flex-wrap items-center justify-center gap-4 mt-9">
+            <a href="order.html" class="mh-gold-btn inline-block">ORDER FOODS <span class="ml-2">→</span></a>
+        </div>
+    </div>
+
+    <!-- Page Details Content (About/Menus/Events/Contact) -->
+    <div id="mh-page-content" class="w-full max-w-5xl mx-auto flex-1 py-12 sm:py-16 hidden">
+        <button onclick="showWebsitePage('home')" class="mb-8 text-sm text-amber-300 hover:text-amber-100">← BACK TO HOME</button>
+        <h2 id="mh-page-title" class="text-3xl sm:text-5xl text-amber-100 mb-5" style="font-family:Georgia,serif"></h2>
+        <div id="mh-page-body" class="text-stone-300 leading-7"></div>
+    </div>
+
+    <footer class="w-full max-w-6xl mx-auto border-t border-amber-200/20 pt-5 text-center text-xs tracking-wider text-stone-500">
+        MR HUNGRY KITCHEN · GOOD FOOD, GOOD MOOD
+    </footer>
+
+    <!-- TABLE RESERVATION MODAL -->
+    <div id="reservation-modal" class="fixed inset-0 bg-black/80 backdrop-blur-md z-[180] flex items-center justify-center p-4 hidden">
+        <div class="bg-[#17130f] border border-amber-500/30 text-stone-100 rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl relative">
+            <div class="flex items-start justify-between mb-5 border-b border-amber-500/20 pb-4">
+                <div>
+                    <span class="text-[10px] font-bold uppercase tracking-[0.25em] text-amber-400">MR HUNGRY KITCHEN</span>
+                    <h3 class="text-xl font-bold font-serif text-amber-100 mt-0.5">Reserve a Table</h3>
+                </div>
+                <button onclick="closeReservationModal()" class="text-stone-400 hover:text-stone-200 text-2xl p-1">&times;</button>
+            </div>
+            <form onsubmit="submitReservation(event)" class="space-y-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-stone-300 mb-1">Full Name</label>
+                        <input type="text" id="res-name" required placeholder="John Doe" class="w-full rounded-xl border border-stone-700 bg-black/40 px-3.5 py-2.5 text-xs text-white outline-none focus:border-amber-400">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-stone-300 mb-1">Phone Number</label>
+                        <input type="tel" id="res-phone" required placeholder="09123456789" class="w-full rounded-xl border border-stone-700 bg-black/40 px-3.5 py-2.5 text-xs text-white outline-none focus:border-amber-400">
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-stone-300 mb-1">Date</label>
+                        <input type="date" id="res-date" required class="w-full rounded-xl border border-stone-700 bg-black/40 px-3.5 py-2.5 text-xs text-white outline-none focus:border-amber-400">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-stone-300 mb-1">Time</label>
+                        <input type="time" id="res-time" required class="w-full rounded-xl border border-stone-700 bg-black/40 px-3.5 py-2.5 text-xs text-white outline-none focus:border-amber-400">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-stone-300 mb-1">Guests</label>
+                        <select id="res-guests" required class="w-full rounded-xl border border-stone-700 bg-black/40 px-3 py-2.5 text-xs text-white outline-none focus:border-amber-400">
+                            <option value="1">1 Person</option>
+                            <option value="2" selected>2 People</option>
+                            <option value="3">3 People</option>
+                            <option value="4">4 People</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="flex gap-3 pt-2">
+                    <button type="button" onclick="closeReservationModal()" class="flex-1 py-3 rounded-full border border-stone-700 text-stone-300 text-xs font-bold">Cancel</button>
+                    <button type="submit" class="flex-1 py-3 rounded-full bg-amber-500 text-stone-950 font-bold text-xs">Confirm</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- LOGOUT CONFIRMATION MODAL -->
+    <div id="logout-confirm-modal" class="fixed inset-0 bg-black/80 backdrop-blur-md z-[250] flex items-center justify-center p-4 hidden">
+        <div class="auth-glass-card w-full max-w-sm rounded-3xl p-6 text-stone-200 text-center shadow-2xl border border-amber-500/30">
+            <h3 class="text-lg font-serif text-amber-100 font-bold mb-2">Log Out Confirmation</h3>
+            <p class="text-xs text-stone-300 mb-6">Are you sure you want to log out?</p>
+            <div class="flex items-center gap-3">
+                <button onclick="closeLogoutModal()" type="button" class="flex-1 py-2.5 rounded-full border border-stone-600 text-stone-300 text-xs font-bold">Cancel</button>
+                <button onclick="confirmLogoutAction()" type="button" class="flex-1 py-2.5 rounded-full bg-red-600 text-white text-xs font-bold">Confirm Log Out</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="../assets/js/homepage.js"></script>
+</body>
+</html>
