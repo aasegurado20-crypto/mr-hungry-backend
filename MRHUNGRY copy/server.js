@@ -219,8 +219,26 @@ const databaseReady = new Promise((resolve, reject) => {
      }
 
      if (duplicateOrderIds.length) {
-       if (!orderColNames.includes('qr_code_hash')) {
-         throw new Error('Cannot safely repair duplicate order IDs without orders.qr_code_hash');
+       const migrationRowIdColumn = 'order_migration_row_id';
+       let currentOrderCols = orderCols;
+       let migrationRowId = currentOrderCols.find(c => c.Field === migrationRowIdColumn);
+       if (!migrationRowId) {
+         const existingAutoIncrementColumn = currentOrderCols.find(
+           c => String(c.Extra || '').includes('auto_increment')
+         );
+         if (existingAutoIncrementColumn) {
+           throw new Error(
+             `Cannot safely repair duplicate order IDs while ${existingAutoIncrementColumn.Field} is AUTO_INCREMENT`
+           );
+         }
+         await promiseDb.query(
+           `ALTER TABLE orders ADD COLUMN ${migrationRowIdColumn} BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE`
+         );
+         [currentOrderCols] = await promiseDb.query('SHOW COLUMNS FROM orders');
+         migrationRowId = currentOrderCols.find(c => c.Field === migrationRowIdColumn);
+       }
+       if (!String(migrationRowId?.Extra || '').includes('auto_increment')) {
+         throw new Error(`orders.${migrationRowIdColumn} is not AUTO_INCREMENT`);
        }
 
        const [maxRows] = await promiseDb.query(
@@ -237,7 +255,8 @@ const databaseReady = new Promise((resolve, reject) => {
          await conn.beginTransaction();
          for (const duplicate of duplicateOrderIds) {
            const [rows] = await conn.query(
-             'SELECT order_id, qr_code_hash, voucher_id FROM orders WHERE order_id <=> ? ORDER BY qr_code_hash',
+             `SELECT order_id, voucher_id, ${migrationRowIdColumn}
+              FROM orders WHERE order_id <=> ? ORDER BY ${migrationRowIdColumn}`,
              [duplicate.order_id]
            );
            if (rows.length !== Number(duplicate.duplicate_count)) {
@@ -253,21 +272,10 @@ const databaseReady = new Promise((resolve, reject) => {
 
            const rowsToReassign = duplicate.order_id === null ? rows : rows.slice(1);
            for (const row of rowsToReassign) {
-             const qrCodeHash = String(row.qr_code_hash || '').trim();
-             if (!qrCodeHash) {
-               throw new Error(`Cannot safely repair order_id ${duplicate.order_id}: missing QR code hash`);
-             }
-             const [hashMatches] = await conn.query(
-               'SELECT COUNT(*) AS match_count FROM orders WHERE qr_code_hash = ?',
-               [qrCodeHash]
-             );
-             if (Number(hashMatches[0].match_count) !== 1) {
-               throw new Error(`Cannot safely repair order_id ${duplicate.order_id}: QR code hash is not unique`);
-             }
-
              const [updateResult] = await conn.query(
-               'UPDATE orders SET order_id = ? WHERE order_id <=> ? AND qr_code_hash = ?',
-               [nextOrderId, duplicate.order_id, qrCodeHash]
+               `UPDATE orders SET order_id = ?
+                WHERE ${migrationRowIdColumn} = ? AND order_id <=> ?`,
+               [nextOrderId, row[migrationRowIdColumn], duplicate.order_id]
              );
              if (updateResult.affectedRows !== 1) {
                throw new Error(`Could not assign a unique ID to order_id ${duplicate.order_id}`);
@@ -293,11 +301,24 @@ const databaseReady = new Promise((resolve, reject) => {
      }
 
      const [orderIndexes] = await promiseDb.query('SHOW INDEX FROM orders');
-     const hasLeadingOrderIdIndex = orderIndexes.some(
-       index => index.Column_name === 'order_id' && Number(index.Seq_in_index) === 1
+     const hasUniqueOrderIdIndex = orderIndexes.some(
+       index =>
+         index.Column_name === 'order_id' &&
+         Number(index.Seq_in_index) === 1 &&
+         Number(index.Non_unique) === 0 &&
+         orderIndexes.filter(candidate => candidate.Key_name === index.Key_name).length === 1
      );
-     if (!hasLeadingOrderIdIndex) {
+     if (!hasUniqueOrderIdIndex) {
+       if (orderIndexes.some(index => index.Key_name === 'uq_orders_order_id')) {
+         await promiseDb.query('DROP INDEX uq_orders_order_id ON orders');
+       }
        await promiseDb.query('ALTER TABLE orders ADD UNIQUE INDEX uq_orders_order_id (order_id)');
+     }
+     const [migrationRowIdColumns] = await promiseDb.query(
+       "SHOW COLUMNS FROM orders LIKE 'order_migration_row_id'"
+     );
+     if (migrationRowIdColumns.length) {
+       await promiseDb.query('ALTER TABLE orders DROP COLUMN order_migration_row_id');
      }
      await promiseDb.query(
        `ALTER TABLE orders MODIFY COLUMN order_id ${integerType[0]} NOT NULL AUTO_INCREMENT`
